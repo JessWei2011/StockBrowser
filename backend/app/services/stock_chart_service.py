@@ -11,7 +11,10 @@ from pydantic import BaseModel
 logger = logging.getLogger(__name__)
 
 # StockCenter 根目錄與檔案夾路徑
-STOCK_CENTER_DIR = "/Users/jess/Desktop/Python/StockCenter"
+STOCK_CENTER_DIR = os.getenv(
+    "STOCK_CENTER_DIR",
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "StockCenter"))
+)
 STOCK_CENTER_REPORTS_DIR = os.path.join(STOCK_CENTER_DIR, "reports")
 STOCK_CENTER_STATE_FILE = os.path.join(STOCK_CENTER_DIR, "reports_state.json")
 
@@ -121,6 +124,8 @@ def generate_stock_report_via_stockcenter(code: str) -> bool:
             cwd=STOCK_CENTER_DIR,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120
         )
         if res.returncode == 0:

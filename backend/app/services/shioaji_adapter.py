@@ -579,7 +579,6 @@ class ShioajiAdapter:
         if not ca_path or not os.path.exists(ca_path):
             candidates = [
                 Path(__file__).resolve().parent.parent.parent.parent / "Sinopac.pfx",
-                Path("/Users/jess/Desktop/Python/永豐下單/Sinopac.pfx"),
             ]
             for c in candidates:
                 if c.exists():

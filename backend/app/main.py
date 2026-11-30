@@ -50,6 +50,21 @@ async def lifespan(app: FastAPI):
 
     # 8. 啟動智慧預約單即時盯盤引擎
     await smart_order_service.start()
+
+    # 9. 背景預熱所有自選股均線快取，加速首次 /api/v1/bootstrap 載入
+    async def _prewarm_ma_cache():
+        try:
+            from backend.app.repositories import db as repo_db
+            from backend.app.services.stock_chart_service import get_multiple_stocks_ma_summary
+            groups = await repo_db.get_all_groups()
+            all_codes = list({it.code for g in groups for it in g.items})
+            if all_codes:
+                await asyncio.to_thread(get_multiple_stocks_ma_summary, all_codes)
+                logger.info(f"Pre-warmed MA summary cache for {len(all_codes)} stocks.")
+        except Exception as e:
+            logger.warning(f"Failed to pre-warm MA summary cache: {e}")
+
+    asyncio.create_task(_prewarm_ma_cache())
     
     logger.info("StockBrowser backend initialized and running.")
     yield

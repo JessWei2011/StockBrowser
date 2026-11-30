@@ -12,7 +12,10 @@ logger = logging.getLogger(__name__)
 
 DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "data"))
 CACHE_FILE = os.path.join(DATA_DIR, "margin_quotas_cache.json")
-STOCK_CENTER_DIR = "/Users/jess/Desktop/Python/StockCenter"
+STOCK_CENTER_DIR = os.getenv(
+    "STOCK_CENTER_DIR",
+    os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "StockCenter"))
+)
 
 # 記憶體內快取
 _quotas_cache: Optional[dict[str, dict]] = None
