@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 import aiosqlite
 import requests
 
-from backend.app.repositories.db import get_db_connection
+from backend.app.repositories.db import get_cache_db_connection
 
 logger = logging.getLogger("news_service")
 
@@ -63,7 +63,7 @@ class NewsService:
 
     async def init_table(self):
         """建立新聞快取資料表，自動滾動保留最新 5 個有新聞的交易日"""
-        async with get_db_connection() as db:
+        async with get_cache_db_connection() as db:
             await db.execute("""
             CREATE TABLE IF NOT EXISTS financial_news (
                 id TEXT PRIMARY KEY,
@@ -170,7 +170,7 @@ class NewsService:
 
         now_iso = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat()
 
-        async with get_db_connection() as db:
+        async with get_cache_db_connection() as db:
             for it in new_items:
                 await db.execute("""
                 INSERT INTO financial_news (id, source, title, date, time, detail, link, category, created_at)
@@ -196,7 +196,7 @@ class NewsService:
         """取得 5 天內的財經新聞。若無資料或快取過期 (> 10 分鐘) 則先更新"""
         await self.init_table()
 
-        async with get_db_connection() as db:
+        async with get_cache_db_connection() as db:
             cursor = await db.execute("SELECT COUNT(*) FROM financial_news")
             row = await cursor.fetchone()
             count = row[0] if row else 0
@@ -205,7 +205,7 @@ class NewsService:
         if count == 0:
             await self.refresh_news()
 
-        async with get_db_connection() as db:
+        async with get_cache_db_connection() as db:
             # 取得保留的最新日期清單 (降冪)
             cursor = await db.execute("SELECT DISTINCT date FROM financial_news ORDER BY date DESC LIMIT 5")
             rows = await cursor.fetchall()

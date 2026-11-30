@@ -56,6 +56,36 @@ async def get_db_connection():
         db.row_factory = aiosqlite.Row
         yield db
 
+@asynccontextmanager
+async def get_cache_db_connection():
+    """連線至獨立的公開資訊快取資料庫 (stock_cache.db)，避免快取膨脹污染同步主庫"""
+    settings.CACHE_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    async with aiosqlite.connect(settings.CACHE_DB_PATH, timeout=10.0) as db:
+        await db.execute("PRAGMA journal_mode = WAL;")
+        await db.execute("PRAGMA busy_timeout = 5000;")
+        db.row_factory = aiosqlite.Row
+        yield db
+
+async def init_cache_db():
+    """初始化公告與新聞快取資料庫 (stock_cache.db)"""
+    async with get_cache_db_connection() as cache_db:
+        await cache_db.execute("""
+        CREATE TABLE IF NOT EXISTS stock_announcements (
+            id TEXT PRIMARY KEY,
+            code TEXT NOT NULL,
+            tag TEXT NOT NULL,
+            title TEXT NOT NULL,
+            date TEXT,
+            detail TEXT,
+            category TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """)
+        await cache_db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_announcements_code ON stock_announcements(code);
+        """)
+        await cache_db.commit()
+
 async def init_db():
     async with get_db_connection() as db:
         await db.execute("""
@@ -89,21 +119,6 @@ async def init_db():
             initial_pnl REAL,
             updated_at TEXT NOT NULL
         );
-        """)
-        await db.execute("""
-        CREATE TABLE IF NOT EXISTS stock_announcements (
-            id TEXT PRIMARY KEY,
-            code TEXT NOT NULL,
-            tag TEXT NOT NULL,
-            title TEXT NOT NULL,
-            date TEXT,
-            detail TEXT,
-            category TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
-        """)
-        await db.execute("""
-        CREATE INDEX IF NOT EXISTS idx_announcements_code ON stock_announcements(code);
         """)
         await db.execute("""
         CREATE TABLE IF NOT EXISTS app_settings (
@@ -230,6 +245,8 @@ async def init_db():
         row = await cursor.fetchone()
         if row and row[0] == 0:
             await seed_default_data(db)
+
+    await init_cache_db()
 
 async def seed_default_data(db: aiosqlite.Connection):
     ts = now_iso()

@@ -18,6 +18,7 @@ class Settings:
     PORT: int = int(os.getenv("PORT", "8000"))
     
     DB_PATH: Path = BASE_DIR / os.getenv("DB_PATH", "data/stock_browser.db")
+    CACHE_DB_PATH: Path = BASE_DIR / os.getenv("CACHE_DB_PATH", "data/stock_cache.db")
     
     # 支援在收盤或週末期間微幅模擬跳動，方便測試 1Hz 推播及 UI 渲染
     ENABLE_OFFHOURS_MOCK_TICKS: bool = os.getenv("ENABLE_OFFHOURS_MOCK_TICKS", "true").lower() in ("true", "1", "t")

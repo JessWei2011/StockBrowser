@@ -179,7 +179,7 @@ class AnnouncementService:
             target_month = 12 if today.month == 1 else today.month - 1
             target_tag_prefix = f"自結{target_month}月"
 
-            async with db.get_db_connection() as conn:
+            async with db.get_cache_db_connection() as conn:
                 cursor = await conn.execute(
                     "SELECT id, code, tag, title, date, detail, category, updated_at FROM stock_announcements ORDER BY date DESC, id DESC"
                 )
@@ -240,7 +240,7 @@ class AnnouncementService:
                 )
                 for it in all_items
             ]
-            async with db.get_db_connection() as conn:
+            async with db.get_cache_db_connection() as conn:
                 await conn.execute("DELETE FROM stock_announcements")
                 await conn.executemany(
                     """
