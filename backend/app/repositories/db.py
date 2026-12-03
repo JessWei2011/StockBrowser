@@ -188,6 +188,12 @@ async def init_db():
         );
         """)
         await db.execute("""
+        CREATE TABLE IF NOT EXISTS paused_subscriptions (
+            code TEXT PRIMARY KEY,
+            paused_at TEXT NOT NULL
+        );
+        """)
+        await db.execute("""
         CREATE TABLE IF NOT EXISTS pocket_ledger (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             event_type TEXT NOT NULL,
@@ -512,9 +518,39 @@ async def sync_group_items(group_id: str, items_data: list[tuple[str, str, str, 
 
 async def get_all_subscribed_codes() -> set[str]:
     async with get_db_connection() as db:
-        cur = await db.execute("SELECT DISTINCT code FROM watchlist_items")
+        cur = await db.execute(
+            """
+            SELECT DISTINCT code FROM watchlist_items
+            WHERE code NOT IN (SELECT code FROM paused_subscriptions)
+              AND security_type != 'DIVIDER'
+              AND code NOT LIKE '/%'
+            """
+        )
         rows = await cur.fetchall()
         return {r["code"] for r in rows}
+
+async def get_paused_codes() -> list[str]:
+    async with get_db_connection() as db:
+        cur = await db.execute("SELECT code FROM paused_subscriptions ORDER BY paused_at ASC")
+        rows = await cur.fetchall()
+        return [r["code"] for r in rows]
+
+async def toggle_code_paused(code: str) -> bool:
+    norm = code.strip().upper()
+    async with get_db_connection() as db:
+        cur = await db.execute("SELECT 1 FROM paused_subscriptions WHERE code = ?", (norm,))
+        exists = await cur.fetchone()
+        if exists:
+            await db.execute("DELETE FROM paused_subscriptions WHERE code = ?", (norm,))
+            await db.commit()
+            return False
+        else:
+            await db.execute(
+                "INSERT OR REPLACE INTO paused_subscriptions (code, paused_at) VALUES (?, ?)",
+                (norm, now_iso()),
+            )
+            await db.commit()
+            return True
 
 async def create_group(name: str) -> WatchlistGroup:
     async with _group_pos_lock:

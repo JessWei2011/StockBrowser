@@ -9,6 +9,14 @@ export interface RealtimeMaResult {
   is20Up: boolean | null;
 }
 
+export interface SortedMaTag {
+  key: '5' | '10' | '20';
+  label: '5MA' | '10MA' | '20MA';
+  shortLabel: '5M' | '10M' | '20M';
+  value: number | null;
+  isUp: boolean | null;
+}
+
 /**
  * 計算盤中動態均線 (Realtime Moving Average) 與站上/跌破判定
  * 
@@ -68,4 +76,27 @@ export function getRealtimeMaIndicators(
   const is20Up = validP && ma20 !== null ? currP! >= ma20 : null;
 
   return { ma5, ma10, ma20, is5Up, is10Up, is20Up };
+}
+
+/**
+ * 依即時均線數值由高到低排序（由左至右，例如 20MA > 5MA > 10MA 即排成 [20MA, 5MA, 10MA]），
+ * 並維持各自「站上亮燈 / 跌破熄燈」狀態。
+ */
+export function getSortedRealtimeMaTags(
+  ind: StockMaSummary | undefined,
+  currP: number | null
+): SortedMaTag[] {
+  const { ma5, ma10, ma20, is5Up, is10Up, is20Up } = getRealtimeMaIndicators(ind, currP);
+  const items: SortedMaTag[] = [
+    { key: '5', label: '5MA', shortLabel: '5M', value: ma5, isUp: is5Up },
+    { key: '10', label: '10MA', shortLabel: '10M', value: ma10, isUp: is10Up },
+    { key: '20', label: '20MA', shortLabel: '20M', value: ma20, isUp: is20Up },
+  ];
+  return items.sort((a, b) => {
+    if (a.value === null && b.value === null) return 0;
+    if (a.value === null) return 1;
+    if (b.value === null) return -1;
+    if (b.value !== a.value) return b.value - a.value;
+    return Number(a.key) - Number(b.key);
+  });
 }

@@ -1,11 +1,14 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import functools
+import itertools
 import logging
 import os
 from pathlib import Path
+import queue
 import random
 import re
+import threading
 import urllib.request
 import json
 import time
@@ -16,11 +19,14 @@ from backend.app.settings import settings
 from backend.app.services.quote_store import quote_store
 from backend.app.domain.models import InstrumentSearchResult
 from backend.app.repositories.db import _LoopBoundLock
+from backend.app.repositories.kline_db import canonicalize_kline_code
+from backend.app.services.kline_aggregator import kline_aggregator
 
 from backend.app.services.market_calendar_service import (
     evaluate_tw_market_status,
     check_twse_emergency_closure,
     get_tw_annual_holidays,
+    is_chart_live_window,
 )
 
 logger = logging.getLogger("shioaji_adapter")
@@ -235,25 +241,222 @@ def calc_position_net_pnl(code: str, price: float, qty: float, cost: float, init
     net_mv = mv - tax - fee
     return round(net_mv - cost, 2)
 
-def format_index_amount(raw_amount: Optional[float]) -> tuple[Optional[float], Optional[str]]:
+def format_index_amount(raw_amount: Optional[float], unit: str = "yuan") -> tuple[Optional[float], Optional[str]]:
     """
-    將大盤成交金額轉換為 (以億為單位的浮點數, 格式化文字如 '3,842億')
-    台股加權指數每日成交額通常在 1,000 ~ 8,000 億元
+    將大盤成交金額確定性轉換為 (以億為單位的浮點數, 格式化文字如 '3,842億')。
+    廢除 <100億 數量級猜測分支，改依來源單位 ('yuan' | 'million' | 'yi') 確定性換算。
     """
     if raw_amount is None or raw_amount <= 0:
         return None, None
-    if raw_amount >= 10_000_000_000:
-        val_in_yi = raw_amount / 100_000_000.0
-    elif raw_amount >= 100_000:
-        val_in_yi = raw_amount / 100.0
-    elif raw_amount >= 10_000:
-        val_in_yi = raw_amount / 100_000.0
+    val = float(raw_amount)
+    if unit == "yuan":
+        val_in_yi = val / 100_000_000.0
+    elif unit == "million":
+        val_in_yi = val / 100.0
+    elif unit == "yi":
+        val_in_yi = val
     else:
-        val_in_yi = raw_amount
+        raise ValueError(f"Unsupported index amount unit: {unit!r}")
 
-    val_in_yi_rounded = round(val_in_yi, 1)
+    val_in_yi_rounded = round(val_in_yi, 2)
     text = f"{int(round(val_in_yi)):,}億"
     return val_in_yi_rounded, text
+
+
+def parse_kbars_to_1d_and_60m(
+    kbars: Any,
+    *,
+    is_index: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Single-pass aggregation of Shioaji api.kbars (1m right-labeled UTC wall-clock) into 1D & 60m bars.
+
+    Bucketing rules:
+    - ts_ns parsed as UTC wall-clock naive datetime (Taiwan local time).
+    - < 09:00:00: discarded (pre-open trial matching).
+    - == 09:00:00: clamped to '09:00' (never 08:00).
+    - 09:00:01..13:00:00: (dt - 1s).replace(minute=0, second=0).
+    - 13:00:01..13:35:00: clamped to '13:00' (includes 13:31-13:33 delayed close).
+    - > 13:35:00 (including 14:30:00 Fixing): excluded from 60m bars; valid >=09:00 bars still aggregate into 1D.
+    """
+    ts_list = getattr(kbars, "ts", None) or []
+    if not ts_list:
+        return [], []
+
+    opens = getattr(kbars, "Open", [])
+    highs = getattr(kbars, "High", [])
+    lows = getattr(kbars, "Low", [])
+    closes = getattr(kbars, "Close", [])
+    vols = getattr(kbars, "Volume", [])
+    amts = getattr(kbars, "Amount", [])
+
+    daily_buckets: dict[str, dict[str, Any]] = {}
+    hourly_buckets: dict[str, dict[str, Any]] = {}
+
+    for i, ts_ns in enumerate(ts_list):
+        c = float(closes[i]) if i < len(closes) else 0.0
+        if c <= 0:
+            continue
+        o = float(opens[i]) if i < len(opens) else c
+        h = float(highs[i]) if i < len(highs) else c
+        l = float(lows[i]) if i < len(lows) else c
+        if is_index:
+            raw_amt = float(amts[i]) if i < len(amts) else 0.0
+            v = max(0.0, raw_amt / 100_000_000.0)
+        else:
+            raw_vol = float(vols[i]) if i < len(vols) else 0.0
+            v = max(0.0, raw_vol)
+
+        dt = datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).replace(tzinfo=None)
+        hms = (dt.hour, dt.minute, dt.second)
+        if hms < (9, 0, 0):
+            continue
+
+        day_key = dt.strftime("%Y-%m-%d")
+        if day_key not in daily_buckets:
+            daily_buckets[day_key] = {
+                "bar_date": day_key,
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "volume": v,
+            }
+        else:
+            db = daily_buckets[day_key]
+            db["high"] = max(db["high"], h)
+            db["low"] = min(db["low"], l)
+            db["close"] = c
+            db["volume"] += v
+
+        # 60m bucketing: strictly 09:00:00..13:35:00
+        if hms > (13, 35, 0):
+            continue
+        if hms == (9, 0, 0):
+            bucket_dt = dt.replace(minute=0, second=0)
+        elif hms <= (13, 0, 0):
+            bucket_dt = (dt - timedelta(seconds=1)).replace(minute=0, second=0)
+        else:
+            bucket_dt = dt.replace(hour=13, minute=0, second=0)
+
+        hour_key = bucket_dt.strftime("%Y-%m-%d %H:00")
+        if hour_key not in hourly_buckets:
+            hourly_buckets[hour_key] = {
+                "bar_ts": hour_key,
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "volume": v,
+            }
+        else:
+            hb = hourly_buckets[hour_key]
+            hb["high"] = max(hb["high"], h)
+            hb["low"] = min(hb["low"], l)
+            hb["close"] = c
+            hb["volume"] += v
+
+    vol_prec = 4 if is_index else 2
+    daily_out = [
+        {
+            "bar_date": k,
+            "open": round(b["open"], 2),
+            "high": round(b["high"], 2),
+            "low": round(b["low"], 2),
+            "close": round(b["close"], 2),
+            "volume": round(b["volume"], vol_prec),
+        }
+        for k, b in sorted(daily_buckets.items())
+    ]
+    hourly_out = [
+        {
+            "bar_ts": k,
+            "open": round(b["open"], 2),
+            "high": round(b["high"], 2),
+            "low": round(b["low"], 2),
+            "close": round(b["close"], 2),
+            "volume": round(b["volume"], vol_prec),
+        }
+        for k, b in sorted(hourly_buckets.items())
+    ]
+    return daily_out, hourly_out
+
+
+class PriorityBrokerScheduler:
+    """Thread-safe PriorityQueue scheduler executing all Shioaji calls on a single worker thread."""
+
+    def __init__(self) -> None:
+        self._pq: queue.PriorityQueue[tuple[int, int, Optional[tuple[Any, ...]]]] = queue.PriorityQueue()
+        self._seq = itertools.count()
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._high_prio_pending = 0
+        self._thread = threading.Thread(
+            target=self._worker_loop,
+            name="shioaji_broker_priority",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            prio, _, payload = self._pq.get()
+            try:
+                if payload is None:
+                    break
+                func, args, kwargs, fut = payload
+                if prio <= 1:
+                    with self._lock:
+                        self._high_prio_pending = max(0, self._high_prio_pending - 1)
+                if fut.set_running_or_notify_cancel():
+                    try:
+                        res = func(*args, **kwargs)
+                        fut.set_result(res)
+                    except Exception as exc:
+                        fut.set_exception(exc)
+            finally:
+                self._pq.task_done()
+
+    def has_high_priority_pending(self) -> bool:
+        with self._lock:
+            return self._high_prio_pending > 0
+
+    def submit(self, func, *args, priority: int = 0, **kwargs) -> Future:
+        with self._lock:
+            if self._stopped:
+                fut: Future = Future()
+                fut.set_exception(RuntimeError("PriorityBrokerScheduler is stopped"))
+                return fut
+            if priority <= 1:
+                self._high_prio_pending += 1
+            fut = Future()
+            seq = next(self._seq)
+            self._pq.put((priority, seq, (func, args, kwargs, fut)))
+            return fut
+
+    async def async_submit(self, func, *args, priority: int = 0, **kwargs):
+        fut = self.submit(func, *args, priority=priority, **kwargs)
+        return await asyncio.wrap_future(fut)
+
+    def stop(self, logout_fn=None, timeout: float = 10.0) -> None:
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            if logout_fn is not None and self._thread.is_alive():
+                fut: Future = Future()
+                seq = next(self._seq)
+                self._pq.put((0, seq, (logout_fn, (), {}, fut)))
+            else:
+                fut = None
+            seq = next(self._seq)
+            self._pq.put((999, seq, None))
+        if fut is not None:
+            try:
+                fut.result(timeout=timeout)
+            except Exception as e:
+                logger.warning(f"Error during broker scheduler logout: {e}")
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
 
 def get_market_order_cutoff(now: datetime) -> datetime:
     """
@@ -292,6 +495,7 @@ class ShioajiAdapter:
         self.is_logged_in = False
         self.last_quote_time: Optional[str] = None
         self.subscribed_codes: set[str] = set()
+        self.streaming_quote_codes: set[str] = set()
         self.subscribed_odd_codes: set[str] = set()
         self.active_group_codes: set[str] = set()
         self.active_order_code: Optional[str] = None
@@ -328,19 +532,13 @@ class ShioajiAdapter:
         self.ca_activated: bool = False
         self._order_modified_prices: dict[str, float] = {}
         self._reconnect_lock = _LoopBoundLock()
-        # 專屬券商執行緒池：單一背景執行緒嚴格序列化外部券商網路 I/O，徹底杜絕 Shioaji C++ 底層跨執行緒競爭或 GIL 互鎖 (deadlock)
-        self._broker_executor: ThreadPoolExecutor = ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="shioaji_broker"
-        )
+        # 專屬券商優先權排程器：單一背景執行緒嚴格序列化外部券商網路 I/O，確保 P0 交易/連線不被 kbars 阻塞
+        self._scheduler = PriorityBrokerScheduler()
+        self._broker_executor: Optional[ThreadPoolExecutor] = None
 
-    async def run_in_broker_executor(self, func, *args, **kwargs):
-        """保證所有外部券商 API 呼叫皆在單一 broker_executor 序列化執行"""
-        loop = asyncio.get_running_loop()
-        if kwargs:
-            pfunc = functools.partial(func, *args, **kwargs)
-            return await loop.run_in_executor(self._broker_executor, pfunc)
-        return await loop.run_in_executor(self._broker_executor, func, *args)
+    async def run_in_broker_executor(self, func, *args, priority: int = 0, **kwargs):
+        """保證所有外部券商 API 呼叫皆經 PriorityBrokerScheduler 序列化執行"""
+        return await self._scheduler.async_submit(func, *args, priority=priority, **kwargs)
 
     async def _fetch_and_apply_closing_odd_lots(self) -> bool:
         """非同步向 TWSE / TPEx 抓取最新盤後零股行情並更新進 quote_store"""
@@ -422,11 +620,11 @@ class ShioajiAdapter:
                     self._notified_deal_keys.clear()
                     self._known_deal_quantities.clear()
                     self._initialized_known_deals = False
+                    kline_aggregator.clear_trade_date(None)
                     # 執行完整的重新登入與連線重建 (重設底層 Solace 報價連線)
                     await self.reconnect()
                     # 刷新最新合約、基準昨收與當日最新 snapshot
-                    loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(self._broker_executor, self.refresh_contracts_and_snapshots)
+                    await self.run_in_broker_executor(self.refresh_contracts_and_snapshots, priority=0)
                     logger.info(f"Scheduled 08:30 morning reconnect & sync completed for {today_str}.")
 
                 # 2. 營業日 08:58 ~ 09:00 開盤前 2 分鐘暖機檢查，確保底層報價連線處於活躍連線狀態
@@ -436,8 +634,7 @@ class ShioajiAdapter:
                     self._last_preopen_warmup_date = today_str
                     if not self.is_connected or not self.is_logged_in:
                         await self.reconnect()
-                    loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(self._broker_executor, self.refresh_contracts_and_snapshots)
+                    await self.run_in_broker_executor(self.refresh_contracts_and_snapshots, priority=0)
                     logger.info(f"Scheduled 08:58 pre-market warm-up completed for {today_str}.")
             except asyncio.CancelledError:
                 break
@@ -532,8 +729,7 @@ class ShioajiAdapter:
                             )
                             self._last_reconnect_attempt_ts = now_ts
                             await self.reconnect()
-                            loop = asyncio.get_running_loop()
-                            await loop.run_in_executor(self._broker_executor, self.refresh_contracts_and_snapshots)
+                            await self.run_in_broker_executor(self.refresh_contracts_and_snapshots, priority=0)
                         continue
 
                     # 情況 B: 盤中交易時段 (09:00 ~ 13:30) 且有訂閱股票 -> 檢測行情心跳
@@ -564,8 +760,7 @@ class ShioajiAdapter:
                                 )
                                 self._last_reconnect_attempt_ts = now_ts
                                 await self.reconnect()
-                                loop = asyncio.get_running_loop()
-                                await loop.run_in_executor(self._broker_executor, self.refresh_contracts_and_snapshots)
+                                await self.run_in_broker_executor(self.refresh_contracts_and_snapshots, priority=0)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -668,15 +863,14 @@ class ShioajiAdapter:
             return False
 
     async def reconnect(self) -> bool:
-        """非同步重新連線永豐 API，採用 _reconnect_lock 確保防重入並於 broker_executor 序列化執行"""
+        """非同步重新連線永豐 API，採用 _reconnect_lock 確保防重入並於 PriorityBrokerScheduler P0 序列化執行"""
         async with self._reconnect_lock:
             now_ts = time.time()
             if self.is_connected and (now_ts - self._last_reconnect_attempt_ts) < 10.0:
                 logger.info("Skipping reconnect as it was performed very recently.")
                 return True
             self._last_reconnect_attempt_ts = now_ts
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._broker_executor, self._sync_reconnect)
+            return await self.run_in_broker_executor(self._sync_reconnect, priority=0)
 
     def stop(self):
         if self._odd_lots_scheduler_task:
@@ -687,13 +881,21 @@ class ShioajiAdapter:
             self._heartbeat_watchdog_task.cancel()
         if self._mock_task:
             self._mock_task.cancel()
-        if self.api and self.is_logged_in:
-            try:
-                self.api.logout()
-            except Exception as e:
-                logger.warning(f"Error during Shioaji logout: {e}")
+
+        def _safe_logout():
+            if self.api and self.is_logged_in:
+                try:
+                    self.api.logout()
+                except Exception as e:
+                    logger.warning(f"Error during Shioaji logout: {e}")
+
+        if hasattr(self, "_scheduler") and self._scheduler:
+            self._scheduler.stop(logout_fn=_safe_logout, timeout=10.0)
+        else:
+            _safe_logout()
         self.is_connected = False
         self.is_logged_in = False
+        self.streaming_quote_codes.clear()
         if hasattr(self, "_broker_executor") and self._broker_executor:
             try:
                 self._broker_executor.shutdown(wait=False, cancel_futures=True)
@@ -739,15 +941,18 @@ class ShioajiAdapter:
                     count += 1
             logger.info(f"Contracts cache built with {count} symbols.")
 
-            # 若已有訂閱中的股票，同步校正其昨收基準價與漲跌停
+            # 若已有訂閱中的股票，同步校正其昨收基準價、漲跌停與注意/處置狀態
             for code in self.subscribed_codes:
                 info = self.contracts_cache.get(code)
-                if info and info.get("reference"):
+                if info:
                     quote_store.update_quote(
                         code=code,
-                        previous_close=info["reference"],
+                        previous_close=info.get("reference"),
                         limit_up=info.get("limitUp"),
-                        limit_down=info.get("limitDown")
+                        limit_down=info.get("limitDown"),
+                        is_attention=info.get("isAttention", False),
+                        disposition_level=info.get("dispositionLevel", 0),
+                        disposition_period=info.get("dispositionPeriod"),
                     )
         except Exception as e:
             logger.error(f"Failed to build contracts cache: {e}", exc_info=True)
@@ -849,9 +1054,8 @@ class ShioajiAdapter:
             return [], {}
 
         try:
-            loop = asyncio.get_running_loop()
             return await asyncio.wait_for(
-                loop.run_in_executor(self._broker_executor, self.fetch_stock_positions),
+                self.run_in_broker_executor(self.fetch_stock_positions, priority=0),
                 timeout=timeout
             )
         except asyncio.TimeoutError:
@@ -1429,17 +1633,141 @@ class ShioajiAdapter:
             if tse_idx:
                 try:
                     self.api.subscribe(tse_idx, quote_type=sj.QuoteType.Quote, version=sj.QuoteVersion.v1)
+                    self.streaming_quote_codes.add("IX0001")
                     logger.info("Subscribed index Quote for TSE (IX0001)")
                 except Exception as e:
                     logger.warning(f"Failed to subscribe TSE index quote: {e}")
             if otc_idx:
                 try:
                     self.api.subscribe(otc_idx, quote_type=sj.QuoteType.Quote, version=sj.QuoteVersion.v1)
+                    self.streaming_quote_codes.add("IX0043")
                     logger.info("Subscribed index Quote for OTC (IX0043)")
                 except Exception as e:
                     logger.warning(f"Failed to subscribe OTC index quote: {e}")
         except Exception as e:
             logger.error(f"Error in _init_and_subscribe_indices: {e}", exc_info=True)
+
+    def _sync_fetch_kbars_1d_and_60m(
+        self,
+        code: str,
+        start_date: str,
+        end_date: str,
+        timeout: int = 8000,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        """Inside-broker-thread helper: fetches api.kbars once and produces both 1D & 60m bars."""
+        if not self.api or not self.is_logged_in:
+            return [], [], 0
+        canon_code = canonicalize_kline_code(code)
+        is_index = canon_code in ("IX0001", "IX0043")
+        if canon_code == "IX0001":
+            contract = self.api.Contracts.Indexs.TSE.get("IX0001")
+        elif canon_code == "IX0043":
+            contract = self.api.Contracts.Indexs.OTC.get("IX0043")
+        else:
+            info = self.contracts_cache.get(canon_code)
+            contract = info.get("contract") if info else None
+            if contract is None:
+                contract = self.api.Contracts.Stocks.get(canon_code)
+        if not contract:
+            return [], [], 0
+
+        kb = self.api.kbars(
+            contract=contract,
+            start=start_date,
+            end=end_date,
+            timeout=timeout,
+        )
+        ts_count = len(getattr(kb, "ts", None) or [])
+        approx_bytes = ts_count * 7 * 8
+        daily_bars, hourly_bars = parse_kbars_to_1d_and_60m(kb, is_index=is_index)
+        return daily_bars, hourly_bars, approx_bytes
+
+    async def get_kbars_1d_and_60m(
+        self,
+        code: str,
+        start_date: str,
+        end_date: str,
+        *,
+        priority: int = 1,
+        timeout: int = 8000,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+        """Priority-scheduled single-pass api.kbars fetch returning (daily_bars, hourly_bars, approx_bytes)."""
+        return await self.run_in_broker_executor(
+            self._sync_fetch_kbars_1d_and_60m,
+            code,
+            start_date,
+            end_date,
+            timeout,
+            priority=priority,
+        )
+
+    def get_index_60m_kbars(self, mkt_code: str, days: int = 60) -> list[dict]:
+        """透過 Shioaji kbars 取得加權 (MKT01) 或櫃買 (MKT02) 指數之 60 分 K 線資料"""
+        if not self.api or not self.is_logged_in:
+            return []
+        try:
+            contract = (
+                self.api.Contracts.Indexs.TSE.get("IX0001")
+                if mkt_code == "MKT01"
+                else self.api.Contracts.Indexs.OTC.get("IX0043")
+                if mkt_code == "MKT02"
+                else None
+            )
+            if not contract:
+                return []
+            end_dt = datetime.now()
+            start_dt = end_dt - timedelta(days=days)
+            kbars = self.api.kbars(
+                contract=contract,
+                start=start_dt.strftime("%Y-%m-%d"),
+                end=end_dt.strftime("%Y-%m-%d"),
+            )
+            ts_list = getattr(kbars, "ts", None) or []
+            if not ts_list:
+                return []
+
+            opens = getattr(kbars, "Open", [])
+            highs = getattr(kbars, "High", [])
+            lows = getattr(kbars, "Low", [])
+            closes = getattr(kbars, "Close", [])
+            vols = getattr(kbars, "Volume", [])
+
+            buckets: dict[str, dict] = {}
+            bucket_order: list[str] = []
+            for i, ts_ns in enumerate(ts_list):
+                dt = datetime.fromtimestamp(ts_ns / 1e9)
+                hour_key = dt.strftime("%m/%d %H:00")
+                o = float(opens[i])
+                h = float(highs[i])
+                l = float(lows[i])
+                c = float(closes[i])
+                v = float(vols[i]) if i < len(vols) else 0.0
+                if c <= 0:
+                    continue
+                if hour_key not in buckets:
+                    buckets[hour_key] = {"open": o, "high": h, "low": l, "close": c, "vol": max(0.0, v)}
+                    bucket_order.append(hour_key)
+                else:
+                    b = buckets[hour_key]
+                    b["high"] = max(b["high"], h)
+                    b["low"] = min(b["low"], l)
+                    b["close"] = c
+                    b["vol"] += max(0.0, v)
+
+            return [
+                {
+                    "date": hk,
+                    "open": round(buckets[hk]["open"], 2),
+                    "high": round(buckets[hk]["high"], 2),
+                    "low": round(buckets[hk]["low"], 2),
+                    "close": round(buckets[hk]["close"], 2),
+                    "volume": round(buckets[hk]["vol"], 2),
+                }
+                for hk in bucket_order
+            ]
+        except Exception as e:
+            logger.warning(f"Failed to fetch Shioaji 60m kbars for {mkt_code}: {e}")
+            return []
 
     def _on_index_quote_callback(self, quote):
         """大盤與櫃買指數即時回呼 (Shioaji QuoteIdxV1: 提供 close, reference, open, high, low, amount_sum)"""
@@ -1483,10 +1811,17 @@ class ShioajiAdapter:
 
                 raw_amt = safe_float(getattr(quote, "amount_sum", None)) or safe_float(getattr(quote, "amount", None))
                 if raw_amt and raw_amt > 0:
-                    amt_val, amt_str = format_index_amount(raw_amt)
+                    amt_val, amt_str = format_index_amount(raw_amt, unit="yuan")
                     if amt_str:
                         self.market_indices[target_key]["volumeText"] = amt_str
                         self.market_indices[target_key]["volumeAmount"] = amt_val
+
+                kline_aggregator.on_index_quote(
+                    code=code,
+                    price=close_p,
+                    total_amount_yuan=raw_amt,
+                    quote_dt=getattr(quote, "datetime", None),
+                )
 
                 # 即時更新當前最新點位至 points
                 pts = self.market_indices[target_key].setdefault("points", [])
@@ -1576,6 +1911,14 @@ class ShioajiAdapter:
                 source_ts=source_ts,
                 data_status="live"
             )
+            if code in self.streaming_quote_codes:
+                kline_aggregator.on_stock_quote(
+                    code=code,
+                    price=last_price,
+                    total_volume=tot_vol,
+                    quote_dt=dt if isinstance(dt, datetime) else None,
+                    simtrade=simtrade,
+                )
         except Exception as e:
             logger.debug(f"Error parsing quote callback: {e}")
 
@@ -1922,8 +2265,7 @@ class ShioajiAdapter:
         self._rebalance_odd_lot_subscriptions()
 
     async def async_set_active_group_codes(self, codes: set[str]):
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._broker_executor, self.set_active_group_codes, codes)
+        await self.run_in_broker_executor(self.set_active_group_codes, codes, priority=0)
 
     def set_active_order_code(self, code: str):
         """更新財神筆當前關注目標代號，保證整股行情與盤中零股優先推播"""
@@ -1939,8 +2281,7 @@ class ShioajiAdapter:
         self._rebalance_odd_lot_subscriptions()
 
     async def async_set_active_order_code(self, code: str):
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(self._broker_executor, self.set_active_order_code, code)
+        await self.run_in_broker_executor(self.set_active_order_code, code, priority=0)
 
     def subscribe_codes(self, codes: set[str]):
         """增量訂閱新加入的股票（嚴格控管 Solace 主題總量不超過 195）"""
@@ -2005,6 +2346,7 @@ class ShioajiAdapter:
                                 version=sj.QuoteVersion.v1
                             )
                             self.subscribed_codes.add(code)
+                            self.streaming_quote_codes.add(code)
                             logger.info(f"Subscribed Quote for {code}")
                         except Exception as e:
                             logger.error(f"Failed to subscribe Quote for {code}: {e}")
@@ -2038,6 +2380,7 @@ class ShioajiAdapter:
                     except Exception as e:
                         logger.error(f"Failed to unsubscribe Quote for {code}: {e}")
                 self.subscribed_codes.discard(code)
+                self.streaming_quote_codes.discard(code)
                 quote_store.remove_quote(code)
 
         # 釋放後重新平衡零股配額
@@ -2048,9 +2391,8 @@ class ShioajiAdapter:
         if not codes:
             return
         try:
-            loop = asyncio.get_running_loop()
             await asyncio.wait_for(
-                loop.run_in_executor(self._broker_executor, self.subscribe_codes, codes),
+                self.run_in_broker_executor(self.subscribe_codes, codes, priority=0),
                 timeout=timeout
             )
         except asyncio.TimeoutError:
@@ -2063,9 +2405,8 @@ class ShioajiAdapter:
         if not codes:
             return
         try:
-            loop = asyncio.get_running_loop()
             await asyncio.wait_for(
-                loop.run_in_executor(self._broker_executor, self.unsubscribe_codes, codes),
+                self.run_in_broker_executor(self.unsubscribe_codes, codes, priority=0),
                 timeout=timeout
             )
         except asyncio.TimeoutError:

@@ -73,7 +73,7 @@ export const Header: React.FC<HeaderProps> = ({
   // 搜尋自動完成：使用 100ms 防抖與 AbortController 防範非同步競爭
   useEffect(() => {
     const trimmed = query.trim();
-    if (!trimmed) {
+    if (!trimmed || trimmed.startsWith('/')) {
       setResults([]);
       setShowDropdown(false);
       return;
@@ -117,19 +117,29 @@ export const Header: React.FC<HeaderProps> = ({
   const handleAdd = async (explicitCode?: string, itemMeta?: InstrumentSearchResult) => {
     if (isSubmittingRef.current || isAdding) return;
 
-    const raw = (explicitCode || query).trim().toUpperCase();
-    if (!raw || !currentGroupId) return;
+    const rawInput = (explicitCode || query).trim();
+    if (!rawInput || !currentGroupId) return;
 
-    let codeToSubmit = raw;
+    let codeToSubmit = rawInput.toUpperCase();
     let meta = itemMeta;
 
-    // 若使用者輸入的是代號格式 (4-6 位英數字)，優先以輸入之代號為準
-    const isCodeFormat = /^[0-9A-Z]{4,6}$/.test(raw);
-    if (!explicitCode && !isCodeFormat && results.length > 0) {
-      codeToSubmit = results[0].code;
-      meta = results[0];
-    } else if (!meta && results.length > 0) {
-      meta = results.find((r) => r.code === codeToSubmit);
+    if (rawInput.startsWith('/')) {
+      const label = rawInput.slice(1).trim();
+      if (!label) {
+        showToast('請輸入分隔標籤名稱，例如 /ASIC', 'error');
+        return;
+      }
+      codeToSubmit = `/${label}`;
+      meta = { code: codeToSubmit, name: label, exchange: 'DIVIDER', securityType: 'DIVIDER', reference: null };
+    } else {
+      // 若使用者輸入的是代號格式 (4-6 位英數字)，優先以輸入之代號為準
+      const isCodeFormat = /^[0-9A-Z]{4,6}$/.test(codeToSubmit);
+      if (!explicitCode && !isCodeFormat && results.length > 0) {
+        codeToSubmit = results[0].code;
+        meta = results[0];
+      } else if (!meta && results.length > 0) {
+        meta = results.find((r) => r.code === codeToSubmit);
+      }
     }
 
     try {
@@ -140,7 +150,9 @@ export const Header: React.FC<HeaderProps> = ({
       await onAddStock(codeToSubmit, meta);
       setQuery('');
       setResults([]);
-      const stockDisplayName = meta?.name ? `${codeToSubmit} (${meta.name})` : codeToSubmit;
+      const stockDisplayName = rawInput.startsWith('/')
+        ? `產業分隔「${meta?.name || codeToSubmit}」`
+        : (meta?.name ? `${codeToSubmit} (${meta.name})` : codeToSubmit);
       showToast(`已成功新增 ${stockDisplayName}`, 'success');
     } catch (e: any) {
       showToast(e.message || '新增失敗', 'error');
@@ -184,7 +196,7 @@ export const Header: React.FC<HeaderProps> = ({
             <input
               type="text"
               className="search-input"
-              placeholder="請輸入股號或商品名稱"
+              placeholder="輸入股號、名稱，或 /產業 建立分隔"
               value={query}
               onChange={(e) => {
                 if (toast) setToast(null);

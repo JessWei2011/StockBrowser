@@ -3,9 +3,10 @@ import time
 import logging
 from backend.app.repositories import db
 from backend.app.repositories.db import _LoopBoundLock
+from backend.app.settings import settings
 from backend.app.services.quote_store import quote_store
 from backend.app.services.shioaji_adapter import shioaji_adapter, is_taiwan_market_open
-from backend.app.services.market_calendar_service import evaluate_tw_market_status
+from backend.app.services.market_calendar_service import evaluate_tw_market_status, is_chart_live_window
 from backend.app.services.publisher import publisher
 
 logger = logging.getLogger("watchlist_service")
@@ -54,6 +55,10 @@ class WatchlistService:
 
         await db.sync_group_items(v_id, items_data)
         await db.sync_group_items(w_id, items_data)
+        if settings.USE_KLINE_DB_PIPELINE and position_codes:
+            from backend.app.services.kline_backfill import kline_backfill
+            for pc in position_codes:
+                asyncio.create_task(kline_backfill.enqueue(pc))
         logger.info(f"Successfully synced {len(items_data)} positions to 財神庫 and 財神簿.")
 
     async def sync_subscriptions(self):
@@ -78,7 +83,8 @@ class WatchlistService:
                 groups = await db.get_all_groups()
                 first_wl = next((g for g in groups if not g.isSystemGroup and g.items), None)
                 if first_wl:
-                    codes = {it.code for it in first_wl.items}
+                    paused_set = set(await db.get_paused_codes())
+                    codes = {it.code for it in first_wl.items} - paused_set
                     await shioaji_adapter.async_set_active_group_codes(codes)
 
     async def set_active_group(self, group_id: str):
@@ -86,7 +92,8 @@ class WatchlistService:
         groups = await db.get_all_groups()
         target = next((g for g in groups if g.id == group_id), None)
         if target:
-            codes = {it.code for it in target.items}
+            paused_set = set(await db.get_paused_codes())
+            codes = {it.code for it in target.items} - paused_set
             await shioaji_adapter.async_set_active_group_codes(codes)
 
     def _trigger_sync(self):
@@ -133,11 +140,13 @@ class WatchlistService:
             logger.warning(f"Error syncing wealth book in bootstrap: {e}")
 
         groups = await db.get_all_groups()
+        paused_codes = await db.get_paused_codes()
         server_ver, all_quotes = quote_store.get_all_quotes()
         all_codes = list({it.code for g in groups for it in g.items})
         indicators = await asyncio.to_thread(get_multiple_stocks_ma_summary, all_codes)
         return {
             "groups": [g.model_dump() for g in groups],
+            "pausedCodes": paused_codes,
             "quotes": {k: v.model_dump() for k, v in all_quotes.items()},
             "announcements": announcement_service.get_all_announcements(),
             "wealthSummary": shioaji_adapter.get_live_wealth_summary(),
@@ -151,8 +160,9 @@ class WatchlistService:
                 "loggedIn": shioaji_adapter.is_logged_in,
                 "lastQuoteTime": shioaji_adapter.last_quote_time,
                 "subscribedCount": len(shioaji_adapter.subscribed_codes),
-                "maxAllowed": 200,
+                "maxAllowed": 96,
                 "isMarketOpen": is_taiwan_market_open(),
+                "isChartLiveWindow": is_chart_live_window(),
                 "marketMode": "auto"
             }
         }
@@ -175,7 +185,17 @@ class WatchlistService:
         await publisher.broadcast_watchlist_changed()
 
     async def add_item(self, group_id: str, code: str):
-        code = code.strip().upper()
+        raw_code = code.strip()
+        if raw_code.startswith("/"):
+            label = raw_code[1:].strip()
+            if not label:
+                raise ValueError("分隔標籤名稱不可為空，例如 /ASIC")
+            div_code = f"/{label}"
+            item = await db.add_item_to_group(group_id, div_code, label, "DIVIDER", "DIVIDER")
+            await publisher.broadcast_watchlist_changed()
+            return item
+
+        code = raw_code.upper()
         # 驗證代號合法性 (若合約快取已建立，且非空)
         if shioaji_adapter.contracts_cache and code not in shioaji_adapter.contracts_cache:
             raise ValueError(f"查無台股標的「{code}」，請確認股票代號是否正確")
@@ -188,6 +208,11 @@ class WatchlistService:
         item = await db.add_item_to_group(group_id, code, name, exchange, sec_type)
         # 背景非同步執行訂閱同步，確保 DB 持久化與 API 回傳在 < 50ms 完成
         self._trigger_sync()
+        if settings.USE_KLINE_DB_PIPELINE:
+            paused_set = set(await db.get_paused_codes())
+            if code not in paused_set:
+                from backend.app.services.kline_backfill import kline_backfill
+                asyncio.create_task(kline_backfill.enqueue(code))
         await publisher.broadcast_watchlist_changed()
         return item
 
@@ -199,5 +224,16 @@ class WatchlistService:
     async def reorder_items(self, group_id: str, codes: list[str]):
         await db.reorder_items(group_id, codes)
         await publisher.broadcast_watchlist_changed()
+
+    async def toggle_pause_subscription(self, code: str) -> dict:
+        norm = code.strip().upper()
+        paused = await db.toggle_code_paused(norm)
+        self._trigger_sync()
+        if not paused and settings.USE_KLINE_DB_PIPELINE:
+            from backend.app.services.kline_backfill import kline_backfill
+            asyncio.create_task(kline_backfill.enqueue(norm))
+        await publisher.broadcast_watchlist_changed()
+        paused_codes = await db.get_paused_codes()
+        return {"code": norm, "paused": paused, "pausedCodes": paused_codes}
 
 watchlist_service = WatchlistService()

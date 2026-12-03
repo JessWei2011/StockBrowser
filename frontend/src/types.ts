@@ -69,6 +69,7 @@ export interface UpstreamStatus {
   subscribedCount: number;
   maxAllowed: number;
   isMarketOpen?: boolean;
+  isChartLiveWindow?: boolean;
   marketMode?: string;
 }
 
@@ -239,6 +240,7 @@ export interface CreateSmartOrderParams {
 
 export interface BootstrapResponse {
   groups: WatchlistGroup[];
+  pausedCodes?: string[];
   quotes: Record<string, QuoteState>;
   announcements?: Record<string, StockAnnouncement[]>;
   positions?: StockPosition[];
@@ -341,6 +343,12 @@ export type WebSocketMessage =
       generatedAt: string;
     }
   | {
+      type: 'kline_backfilled';
+      code: string;
+      intervals: string[];
+      generatedAt: string;
+    }
+  | {
       type: 'pong';
       ts: string;
     };
@@ -414,6 +422,9 @@ export interface StockChartData {
   margin: MarginFlowItem[];
   holders: HolderFlowItem[];
   isAppendedToday: boolean;
+  source?: string;
+  backfillStatus?: 'ready' | 'queued' | 'backfilling' | 'partial' | 'error';
+  barCount?: number;
 }
 
 export interface OrderItem {

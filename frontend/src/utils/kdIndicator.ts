@@ -190,3 +190,24 @@ export function getCalculatedWeeklyKD(kline: KlineBar[]) {
 export function getCalculatedKD(kline: KlineBar[], period: KdPeriod = 'daily') {
   return period === 'weekly' ? getCalculatedWeeklyKD(kline) : getCalculatedDailyKD(kline);
 }
+
+/**
+ * 計算成交量 / 成交額之移動平均線 (預設 5MA)
+ */
+export function getCalculatedVolumeMA(kline: KlineBar[], period = 5): (number | null)[] {
+  const n = kline.length;
+  const res: (number | null)[] = new Array(n).fill(null);
+  if (n < period) return res;
+
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    sum += kline[i].volume || 0;
+    if (i >= period) {
+      sum -= kline[i - period].volume || 0;
+    }
+    if (i >= period - 1) {
+      res[i] = Math.round((sum / period) * 100) / 100;
+    }
+  }
+  return res;
+}

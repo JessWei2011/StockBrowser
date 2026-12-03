@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import type { QuoteState, WatchlistItem, StockAnnouncement, StockMaSummary } from '../types';
 import { filterActiveAnnouncements } from '../utils/announcements';
-import { getRealtimeMaIndicators } from '../utils/maUtils';
+import { getSortedRealtimeMaTags } from '../utils/maUtils';
 import { isLimitUpPrice, isLimitDownPrice } from '../utils/limitPriceUtils';
 import { StockNotePopover } from './StockNotePopover';
 import { StockTrendSparkline } from './StockTrendSparkline';
@@ -17,6 +17,8 @@ interface QuoteTableProps {
   onToggleCandidate?: (code: string) => void;
   quickTrackedCodes?: Set<string>;
   onToggleQuickTrack?: (code: string, name?: string, exchange?: string) => void;
+  pausedCodes?: Set<string>;
+  onTogglePauseSubscription?: (code: string) => void | Promise<void>;
   onRemoveItem: (code: string) => Promise<void>;
   onMoveItem?: (index: number, direction: 'up' | 'down') => Promise<void>;
   onReorderItems: (fromIndex: number, toIndex: number) => Promise<void>;
@@ -35,6 +37,8 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
   onToggleCandidate,
   quickTrackedCodes,
   onToggleQuickTrack,
+  pausedCodes,
+  onTogglePauseSubscription,
   onRemoveItem,
   onReorderItems,
   onSelectStock,
@@ -143,6 +147,43 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
             </tr>
           ) : (
             items.map((item, idx) => {
+              const isDragging = draggedIdx === idx;
+              const isDropTarget = dragOverIdx === idx;
+
+              if (item.securityType === 'DIVIDER' || item.code.startsWith('/')) {
+                const divLabel = item.name || item.code.replace(/^\/+/, '');
+                return (
+                  <tr
+                    key={item.id}
+                    className={`quote-divider-row ${isDragging ? 'row-dragging' : ''} ${
+                      isDropTarget ? 'row-drop-target' : ''
+                    }`}
+                    draggable
+                    onDragStart={(e) => handleDragStart(e, idx)}
+                    onDragOver={(e) => handleDragOver(e, idx)}
+                    onDragEnd={handleDragEnd}
+                    onDrop={(e) => handleDrop(e, idx)}
+                  >
+                    <td colSpan={12} className="td-divider-banner">
+                      <div className="divider-banner-inner">
+                        <span className="drag-handle" title="按住滑鼠拖曳整列以調整順序">⠿</span>
+                        <span className="divider-label">{divLabel}</span>
+                        {!isWealthGroup && (
+                          <button
+                            type="button"
+                            className="btn-cell-delete btn-divider-delete"
+                            title="刪除此分隔標籤"
+                            onClick={() => onRemoveItem(item.code)}
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              }
+
               const q = quotes[item.code];
               const prev = (q?.previousClose && q.previousClose > 0) ? q.previousClose : null;
               const last = (q?.last && q.last > 0) ? q.last : null;
@@ -173,9 +214,6 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                 changeClass = 'color-down'; // 跌停必定為綠
               }
 
-              const isDragging = draggedIdx === idx;
-              const isDropTarget = dragOverIdx === idx;
-
               const isSimulated = q?.isSimulated ?? false;
               const isAttention = q?.isAttention ?? false;
               const dispositionLevel = q?.dispositionLevel ?? 0;
@@ -184,7 +222,8 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
               const dispPrefix = lvlStr ? `處置${lvlStr}` : '處置';
               const dispText = dispositionPeriod ? `${dispPrefix} ${dispositionPeriod}` : dispPrefix;
 
-              const isDimmed = Boolean(
+              const isPaused = Boolean(pausedCodes?.has(item.code));
+              const isDimmed = isPaused || Boolean(
                 isWealthGroup && (
                   item.code.startsWith('00') ||
                   ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase()) ||
@@ -263,9 +302,9 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                             </button>
                           </div>
                           <span
-                            className={isEtfOrBond ? 'stock-plain' : 'stock-clickable'}
-                            onClick={!isEtfOrBond && onSelectStock ? () => onSelectStock(item.code) : undefined}
-                            title={!isEtfOrBond ? '點擊開啟個股動態技術走勢圖 (K線/均線/布林/籌碼/大戶)' : undefined}
+                            className="stock-clickable"
+                            onClick={onSelectStock ? () => onSelectStock(item.code) : undefined}
+                            title={isEtfOrBond ? '點擊開啟 ETF 動態技術走勢圖 (K線/均線/布林/KD/RSI/DMI)' : '點擊開啟個股動態技術走勢圖 (K線/均線/布林/籌碼/大戶)'}
                           >
                             <span
                               className={`exchange-badge ${isOtc ? 'badge-otc' : 'badge-tse'}`}
@@ -435,31 +474,22 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                       const isEtfOrBond = item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase());
                       const ind = indicators[item.code];
                       const currP = (q?.last && q.last > 0) ? q.last : ((prev && prev > 0) ? prev : null);
-                      const { ma5, ma10, ma20, is5Up, is10Up, is20Up } = getRealtimeMaIndicators(ind, currP);
+                      const sortedMaTags = getSortedRealtimeMaTags(ind, currP);
 
                       return (
                         <div className="action-cell-content">
-                          {/* 均線標籤：個股顯示，ETF與債券不用 */}
+                          {/* 均線標籤（依即時均線價位由高到低排序，站上亮燈、跌落熄燈）：個股顯示，ETF與債券不用 */}
                           {!isEtfOrBond ? (
                             <div className="ma-tag-group">
-                              <span
-                                className={`ma-tag ${is5Up === true ? 'tag-up' : (is5Up === false ? 'tag-down' : 'tag-neutral')}`}
-                                title={ma5 !== null && ma5 !== undefined ? `5MA: ${ma5.toFixed(2)}${currP !== null ? ` (現價 ${currP.toFixed(2)} ${is5Up ? '衝破/站上' : '跌破'})` : ''}` : '5MA 資料計算中'}
-                              >
-                                5MA
-                              </span>
-                              <span
-                                className={`ma-tag ${is10Up === true ? 'tag-up' : (is10Up === false ? 'tag-down' : 'tag-neutral')}`}
-                                title={ma10 !== null && ma10 !== undefined ? `10MA: ${ma10.toFixed(2)}${currP !== null ? ` (現價 ${currP.toFixed(2)} ${is10Up ? '衝破/站上' : '跌破'})` : ''}` : '10MA 資料計算中'}
-                              >
-                                10MA
-                              </span>
-                              <span
-                                className={`ma-tag ${is20Up === true ? 'tag-up' : (is20Up === false ? 'tag-down' : 'tag-neutral')}`}
-                                title={ma20 !== null && ma20 !== undefined ? `20MA: ${ma20.toFixed(2)}${currP !== null ? ` (現價 ${currP.toFixed(2)} ${is20Up ? '衝破/站上' : '跌破'})` : ''}` : '20MA 資料計算中'}
-                              >
-                                20MA
-                              </span>
+                              {sortedMaTags.map((tag) => (
+                                <span
+                                  key={tag.key}
+                                  className={`ma-tag ${tag.isUp === true ? 'tag-up' : (tag.isUp === false ? 'tag-down' : 'tag-neutral')}`}
+                                  title={tag.value !== null ? `${tag.label}: ${tag.value.toFixed(2)}${currP !== null ? ` (現價 ${currP.toFixed(2)} ${tag.isUp ? '衝破/站上' : '跌破'})` : ''}` : `${tag.label} 資料計算中`}
+                                >
+                                  {tag.label}
+                                </span>
+                              ))}
                               <button
                                 type="button"
                                 className={`stock-note-btn ${activeNoteTarget?.code === item.code ? 'active' : ''}`}
@@ -487,15 +517,40 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                             <span className="order-shortcut-arrow">↗</span>
                           </button>
 
-                          {/* 刪除鍵：財神簿外之群組保留刪除功能 */}
+                          {/* 停止訂閱與刪除鍵：財神簿外之群組保留操作功能 */}
                           {!isWealthGroup && (
-                            <button
-                              className="btn-cell-delete"
-                              title="從此群組移除"
-                              onClick={() => onRemoveItem(item.code)}
-                            >
-                              ✕
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className={`btn-cell-pause ${isPaused ? 'paused' : ''}`}
+                                title={isPaused ? '恢復訂閱即時報價' : '停止訂閱即時報價（保留清單、釋放永豐額度）'}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onTogglePauseSubscription?.(item.code);
+                                }}
+                              >
+                                <svg
+                                  width="14"
+                                  height="14"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2.2"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                >
+                                  <circle cx="12" cy="12" r="9" />
+                                  <line x1="5.6" y1="18.4" x2="18.4" y2="5.6" />
+                                </svg>
+                              </button>
+                              <button
+                                className="btn-cell-delete"
+                                title="從此群組移除"
+                                onClick={() => onRemoveItem(item.code)}
+                              >
+                                ✕
+                              </button>
+                            </>
                           )}
                         </div>
                       );

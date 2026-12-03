@@ -14,6 +14,7 @@ interface GlobalIndicesModalProps {
     badgeLabel: string;
     badgeType: string;
   };
+  isChartLiveWindow?: boolean;
   theme?: 'light' | 'dark';
 }
 
@@ -179,6 +180,7 @@ const GlobalIndicesModalContent: React.FC<GlobalIndicesModalProps> = ({
   initialTab = 'all',
   twIndices,
   twMarketStatus,
+  isChartLiveWindow,
   theme,
 }) => {
   const [activeTab, setActiveTab] = useState<'all' | 'tw' | 'us' | 'asia'>(initialTab);
@@ -642,6 +644,36 @@ const GlobalIndicesModalContent: React.FC<GlobalIndicesModalProps> = ({
         }
         statusLabel={selectedChartIndex?.statusLabel}
         statusClass={selectedChartIndex?.statusClass}
+        open={
+          selectedChartIndex?.code === 'IX0001'
+            ? effectiveTw?.TSE?.open
+            : selectedChartIndex?.code === 'IX0043'
+            ? effectiveTw?.OTC?.open
+            : data?.us?.find((u) => u.symbol === selectedChartIndex?.code)?.open
+        }
+        high={
+          selectedChartIndex?.code === 'IX0001'
+            ? effectiveTw?.TSE?.high
+            : selectedChartIndex?.code === 'IX0043'
+            ? effectiveTw?.OTC?.high
+            : data?.us?.find((u) => u.symbol === selectedChartIndex?.code)?.high
+        }
+        low={
+          selectedChartIndex?.code === 'IX0001'
+            ? effectiveTw?.TSE?.low
+            : selectedChartIndex?.code === 'IX0043'
+            ? effectiveTw?.OTC?.low
+            : data?.us?.find((u) => u.symbol === selectedChartIndex?.code)?.low
+        }
+        volumeAmount={
+          selectedChartIndex?.code === 'IX0001'
+            ? effectiveTw?.TSE?.volumeAmount
+            : selectedChartIndex?.code === 'IX0043'
+            ? effectiveTw?.OTC?.volumeAmount
+            : null
+        }
+        twMarketStatus={twMarketStatus}
+        isChartLiveWindow={isChartLiveWindow}
         theme={theme}
       />
     </div>

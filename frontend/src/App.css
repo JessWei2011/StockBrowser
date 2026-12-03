@@ -2353,18 +2353,17 @@ button, input, select, textarea {
   position: fixed;
   inset: 0;
   z-index: 99998;
-}
-
-.backdrop-desktop {
-  background: transparent;
-}
-
-.backdrop-mobile {
-  background: rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(4px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(3px);
 }
 
 .stock-note-popover-card {
+  width: min(440px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
   background: rgba(18, 24, 38, 0.95);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
@@ -2756,6 +2755,29 @@ button, input, select, textarea {
   border-color: rgba(245, 158, 11, 0.4);
 }
 
+
+.btn-cell-pause {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.btn-cell-pause:hover {
+  color: #f59e0b;
+  background-color: rgba(245, 158, 11, 0.15);
+}
+
+.btn-cell-pause.paused {
+  color: #f59e0b;
+  background-color: rgba(245, 158, 11, 0.15);
+}
 
 .btn-cell-delete {
   background: transparent;
@@ -3251,6 +3273,17 @@ button, input, select, textarea {
   color: #ef4444;
 }
 
+.btn-flat-pause {
+  width: auto;
+  padding: 0 6px;
+}
+
+.btn-flat-pause:hover,
+.btn-flat-pause.paused {
+  background-color: rgba(245, 158, 11, 0.15);
+  color: #f59e0b;
+}
+
 /* Footer */
 .app-footer {
   display: flex;
@@ -3732,11 +3765,19 @@ button, input, select, textarea {
   }
   .chart-drawer-header {
     padding: 8px 12px !important;
+    flex-wrap: wrap;
+    gap: 6px;
   }
   .chart-drawer-title-area {
+    flex: 1 1 auto;
+    min-width: 0;
     gap: 6px !important;
     align-items: center !important;
     flex-wrap: wrap !important;
+  }
+  .chart-drawer-actions {
+    flex-shrink: 0;
+    margin-left: auto;
   }
   .chart-stock-code {
     font-size: 16px !important;
@@ -6235,8 +6276,8 @@ button, input, select, textarea {
 }
 
 .chart-drawer-panel {
-  width: 760px;
-  max-width: 95vw;
+  width: 1520px;
+  max-width: 96vw;
   height: 100%;
   background-color: var(--bg-card);
   border-left: 1px solid var(--border-color);
@@ -6518,10 +6559,7 @@ button, input, select, textarea {
 /* TradingView 風格右側 Y 軸彩色防重疊數值膠囊標籤 */
 .echart-right-price-badges {
   position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 78px;
+  inset: 0;
   pointer-events: none;
   z-index: 6;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -6530,7 +6568,6 @@ button, input, select, textarea {
 
 .echart-price-badge-item {
   position: absolute;
-  right: 1px;
   width: 76px;
   height: 18px;
   display: flex;
@@ -9480,6 +9517,8 @@ button, input, select, textarea {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: var(--bg-hover, rgba(255, 255, 255, 0.08));
   border: 1px solid var(--border-color);
   border-radius: 20px;
@@ -11942,10 +11981,10 @@ input:checked + .slider.round:before {
 
 /* ==================== 獨立大盤 K 線技術分析大彈窗 (含年線 MA240) ==================== */
 .global-index-chart-container {
-  width: min(1380px, 95vw);
-  max-width: 1380px;
-  height: min(880px, 92vh);
-  max-height: 92vh;
+  width: min(1794px, 96vw);
+  max-width: 1794px;
+  height: min(900px, 94vh);
+  max-height: 94vh;
   background: var(--bg-card);
   border: 1px solid var(--border-color);
   border-radius: 16px;
@@ -11968,7 +12007,7 @@ input:checked + .slider.round:before {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   padding-bottom: 12px;
   border-bottom: 1px solid var(--border-color);
   flex-shrink: 0;
@@ -11977,19 +12016,23 @@ input:checked + .slider.round:before {
 .global-index-chart-header-left {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
+  flex-shrink: 0;
 }
 
 .index-title-info {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .index-title-row {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 
 .index-main-name {
@@ -11997,6 +12040,7 @@ input:checked + .slider.round:before {
   font-weight: 800;
   color: var(--text-main);
   letter-spacing: -0.02em;
+  white-space: nowrap;
 }
 
 .index-symbol-pill {
@@ -12018,6 +12062,8 @@ input:checked + .slider.round:before {
   font-weight: 600;
   padding: 2px 9px;
   border-radius: 20px;
+  white-space: nowrap;
+  flex-shrink: 0;
   background: rgba(34, 197, 94, 0.12);
   color: #22c55e;
 }
@@ -12043,19 +12089,23 @@ input:checked + .slider.round:before {
 .index-price-row {
   display: flex;
   align-items: baseline;
-  gap: 12px;
+  gap: 10px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 
 .index-live-price {
   font-size: 22px;
   font-weight: 800;
   font-family: var(--font-mono, monospace);
+  white-space: nowrap;
 }
 
 .index-live-chg {
   font-size: 14px;
   font-weight: 700;
   font-family: var(--font-mono, monospace);
+  white-space: nowrap;
 }
 
 .index-ma240-badge {
@@ -12090,7 +12140,9 @@ input:checked + .slider.round:before {
 .global-index-chart-header-right {
   display: flex;
   align-items: center;
-  gap: 14px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .chart-range-pill-group,
@@ -12260,4 +12312,65 @@ input:checked + .slider.round:before {
   .chart-range-pill-group {
     overflow-x: auto;
   }
+}
+
+/* ── 產業分隔標籤橫幅列 (/ASIC 等) ─────────────────────────────────────── */
+.quote-divider-row {
+  background: transparent;
+}
+.quote-divider-row:hover {
+  background: rgba(148, 163, 184, 0.08);
+}
+.td-divider-banner {
+  padding: 1px 8px !important;
+  line-height: 1.1;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+}
+.divider-banner-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 18px;
+}
+.quote-divider-row .drag-handle {
+  font-size: 12px;
+  line-height: 1;
+}
+.quote-divider-row .divider-label {
+  margin-left: 58px;
+}
+.btn-divider-delete {
+  margin-left: auto;
+  padding: 0 4px !important;
+  font-size: 11px !important;
+  line-height: 1 !important;
+  height: 16px !important;
+  min-height: 16px !important;
+}
+.divider-label {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.05em;
+  color: #60a5fa;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.28);
+  white-space: nowrap;
+}
+[data-theme='light'] .divider-label {
+  color: #1d4ed8;
+  background: rgba(37, 99, 235, 0.08);
+  border-color: rgba(37, 99, 235, 0.25);
+}
+.compact-divider-row {
+  grid-column: 1 / -1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 8px;
+  margin: 1px 0;
 }

@@ -2,9 +2,11 @@ import asyncio
 import json
 import logging
 from datetime import datetime, timezone
+from typing import Optional
 from fastapi import WebSocket
 from backend.app.services.quote_store import quote_store, now_iso
 from backend.app.services.shioaji_adapter import shioaji_adapter, is_taiwan_market_open
+from backend.app.services.market_calendar_service import is_chart_live_window
 
 logger = logging.getLogger("publisher")
 
@@ -75,6 +77,15 @@ class BatchPublisher:
             "data": alert_data
         })
 
+    async def broadcast_kline_backfilled(self, code: str, intervals: Optional[list[str]] = None):
+        """廣播 K 線背景補洞完成事件，通知前端自動刷新圖表與指標"""
+        await self.broadcast({
+            "type": "kline_backfilled",
+            "code": code,
+            "intervals": intervals or ["1d", "60m"],
+            "generatedAt": now_iso(),
+        })
+
     async def start(self):
         if self._running:
             return
@@ -119,8 +130,9 @@ class BatchPublisher:
                             "loggedIn": shioaji_adapter.is_logged_in,
                             "lastQuoteTime": shioaji_adapter.last_quote_time,
                             "subscribedCount": len(shioaji_adapter.subscribed_codes),
-                            "maxAllowed": 200,
+                            "maxAllowed": 96,
                             "isMarketOpen": is_taiwan_market_open(),
+                            "isChartLiveWindow": is_chart_live_window(),
                         },
                     }
                     await self.broadcast(delta_msg)

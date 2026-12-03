@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import type { QuoteState, WatchlistItem, StockAnnouncement, StockMaSummary } from '../types';
 import { filterActiveAnnouncements } from '../utils/announcements';
-import { getRealtimeMaIndicators } from '../utils/maUtils';
+import { getSortedRealtimeMaTags } from '../utils/maUtils';
 import { isLimitUpPrice, isLimitDownPrice } from '../utils/limitPriceUtils';
 import { StockNotePopover } from './StockNotePopover';
 
@@ -14,6 +14,8 @@ interface CompactCardListProps {
   dirtyCodes: Set<string>;
   candidateCodes?: Set<string>;
   onToggleCandidate?: (code: string) => void;
+  pausedCodes?: Set<string>;
+  onTogglePauseSubscription?: (code: string) => void | Promise<void>;
   onRemoveItem: (code: string) => Promise<void>;
   onMoveItem: (index: number, direction: 'up' | 'down') => Promise<void>;
   onSelectStock?: (code: string) => void;
@@ -29,6 +31,8 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
   indicators = {},
   candidateCodes,
   onToggleCandidate,
+  pausedCodes,
+  onTogglePauseSubscription,
   onRemoveItem,
   onMoveItem,
   onSelectStock,
@@ -97,6 +101,14 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
   return (
     <div className="flat-card-container">
       {items.map((item, idx) => {
+        if (item.securityType === 'DIVIDER' || item.code.startsWith('/')) {
+          const divLabel = item.name || item.code.replace(/^\/+/, '');
+          return (
+            <div key={item.id} className="compact-divider-row">
+              <span className="divider-label">{divLabel}</span>
+            </div>
+          );
+        }
         const q = quotes[item.code];
         const prev = (q?.previousClose && q.previousClose > 0) ? q.previousClose : null;
         const last = (q?.last && q.last > 0) ? q.last : null;
@@ -148,7 +160,8 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
         const hasAtt = !hasDisp && Boolean(attAnn || isAttention);
         const attTitle = attAnn ? `${attAnn.title}\n${attAnn.detail || ''}`.trim() : '注意股票';
 
-        const isDimmed = Boolean(
+        const isPaused = Boolean(pausedCodes?.has(item.code));
+        const isDimmed = isPaused || Boolean(
           isWealthGroup && (
             item.code.startsWith('00') ||
             ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase()) ||
@@ -163,7 +176,7 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
           <div
             key={item.id}
             className={`flat-stock-item ${isDimmed ? 'card-dimmed' : ''}`}
-            onClick={!isEtfOrBond && onSelectStock ? () => onSelectStock(item.code) : undefined}
+            onClick={onSelectStock ? () => onSelectStock(item.code) : undefined}
           >
             {/* 上半行：商品識別 (左) + 核心即時現價與漲跌 (右) */}
             <div className="flat-row-primary">
@@ -288,28 +301,19 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
                 {!isEtfOrBond ? (() => {
                   const ind = indicators[item.code];
                   const currP = (q?.last && q.last > 0) ? q.last : ((prev && prev > 0) ? prev : null);
-                  const { ma5, ma10, ma20, is5Up, is10Up, is20Up } = getRealtimeMaIndicators(ind, currP);
+                  const sortedMaTags = getSortedRealtimeMaTags(ind, currP);
 
                   return (
                     <div className="ma-tag-group ma-tag-group-card">
-                      <span
-                        className={`ma-tag ${is5Up === true ? 'tag-up' : (is5Up === false ? 'tag-down' : 'tag-neutral')}`}
-                        title={ma5 !== null && ma5 !== undefined ? `5MA: ${ma5.toFixed(2)}${currP !== null ? ` (現價 ${currP.toFixed(2)} ${is5Up ? '衝破/站上' : '跌破'})` : ''}` : '5MA'}
-                      >
-                        5M
-                      </span>
-                      <span
-                        className={`ma-tag ${is10Up === true ? 'tag-up' : (is10Up === false ? 'tag-down' : 'tag-neutral')}`}
-                        title={ma10 !== null && ma10 !== undefined ? `10MA: ${ma10.toFixed(2)}${currP !== null ? ` (現價 ${currP.toFixed(2)} ${is10Up ? '衝破/站上' : '跌破'})` : ''}` : '10MA'}
-                      >
-                        10M
-                      </span>
-                      <span
-                        className={`ma-tag ${is20Up === true ? 'tag-up' : (is20Up === false ? 'tag-down' : 'tag-neutral')}`}
-                        title={ma20 !== null && ma20 !== undefined ? `20MA: ${ma20.toFixed(2)}${currP !== null ? ` (現價 ${currP.toFixed(2)} ${is20Up ? '衝破/站上' : '跌破'})` : ''}` : '20MA'}
-                      >
-                        20M
-                      </span>
+                      {sortedMaTags.map((tag) => (
+                        <span
+                          key={tag.key}
+                          className={`ma-tag ${tag.isUp === true ? 'tag-up' : (tag.isUp === false ? 'tag-down' : 'tag-neutral')}`}
+                          title={tag.value !== null ? `${tag.label}: ${tag.value.toFixed(2)}${currP !== null ? ` (現價 ${currP.toFixed(2)} ${tag.isUp ? '衝破/站上' : '跌破'})` : ''}` : tag.label}
+                        >
+                          {tag.shortLabel}
+                        </span>
+                      ))}
                       <button
                         type="button"
                         className={`stock-note-btn stock-note-btn-compact ${activeNoteTarget?.code === item.code ? 'active' : ''}`}
@@ -362,14 +366,38 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
                     ↓ 下移
                   </button>
                   {!isWealthGroup && (
-                    <button
-                      type="button"
-                      className="btn-flat-action btn-flat-delete"
-                      onClick={() => onRemoveItem(item.code)}
-                      title="刪除商品"
-                    >
-                      ✕ 刪除
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className={`btn-flat-action btn-flat-pause ${isPaused ? 'paused' : ''}`}
+                        onClick={() => onTogglePauseSubscription?.(item.code)}
+                        title={isPaused ? '恢復訂閱即時報價' : '停止訂閱即時報價（保留清單、釋放永豐額度）'}
+                      >
+                        <svg
+                          width="12"
+                          height="12"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2.2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          style={{ marginRight: '3px' }}
+                        >
+                          <circle cx="12" cy="12" r="9" />
+                          <line x1="5.6" y1="18.4" x2="18.4" y2="5.6" />
+                        </svg>
+                        {isPaused ? '恢復訂閱' : '停止訂閱'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-flat-action btn-flat-delete"
+                        onClick={() => onRemoveItem(item.code)}
+                        title="刪除商品"
+                      >
+                        ✕ 刪除
+                      </button>
+                    </>
                   )}
                 </div>
               </div>

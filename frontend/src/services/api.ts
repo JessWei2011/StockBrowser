@@ -135,7 +135,10 @@ export async function addItem(groupId: string, code: string, signal?: AbortSigna
 }
 
 export async function removeItem(groupId: string, code: string, signal?: AbortSignal): Promise<void> {
-  const res = await fetchWithTimeout(`${API_BASE}/api/v1/groups/${groupId}/items/${code}`, {
+  const url = code.startsWith('/')
+    ? `${API_BASE}/api/v1/groups/${groupId}/items/divider?code=${encodeURIComponent(code)}`
+    : `${API_BASE}/api/v1/groups/${groupId}/items/${encodeURIComponent(code)}`;
+  const res = await fetchWithTimeout(url, {
     method: 'DELETE',
     signal,
   }, 8000);
@@ -146,6 +149,21 @@ export async function removeItem(groupId: string, code: string, signal?: AbortSi
     }
     throw new Error(err.detail || `移除商品 ${code} 失敗`);
   }
+}
+
+export async function togglePauseSubscription(
+  code: string
+): Promise<{ code: string; paused: boolean; pausedCodes: string[] }> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/v1/subscriptions/${encodeURIComponent(code.trim().toUpperCase())}/toggle-pause`,
+    { method: 'POST' },
+    8000
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `切換 ${code} 訂閱狀態失敗`);
+  }
+  return res.json();
 }
 
 export async function reorderItems(groupId: string, codes: string[]): Promise<void> {
@@ -163,9 +181,17 @@ export async function fetchAnnouncements(): Promise<Record<string, StockAnnounce
   return res.json();
 }
 
-export async function fetchStockChart(code: string): Promise<any> {
-  // 給予 60 秒充裕等待時間，確保新個股連動 StockCenter 現場生成時不被前端提早截斷中斷
-  const res = await fetchWithTimeout(`${API_BASE}/api/v1/charts/${encodeURIComponent(code)}`, {}, 60000);
+export async function fetchStockChart(
+  code: string,
+  interval: '1d' | '60m' = '1d',
+  signal?: AbortSignal
+): Promise<any> {
+  const qs = interval === '60m' ? '?interval=60m' : '';
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/v1/charts/${encodeURIComponent(code)}${qs}`,
+    { signal },
+    15000
+  );
   if (!res.ok) throw new Error(`Chart data not found: ${res.statusText}`);
   return res.json();
 }

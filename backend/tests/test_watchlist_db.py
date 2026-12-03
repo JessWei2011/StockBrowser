@@ -58,3 +58,33 @@ async def test_watchlist_db_crud(tmp_path):
     groups_reordered2 = await db.get_all_groups()
     custom_ids_2 = [g.id for g in groups_reordered2 if g.id in (g_a.id, g_b.id, g_c.id)]
     assert custom_ids_2 == [g_c.id, g_a.id, g_b.id]
+
+
+@pytest.mark.asyncio
+async def test_paused_subscriptions_toggle(tmp_path):
+    settings.DB_PATH = tmp_path / "test_paused.db"
+    await db.init_db()
+
+    g1 = await db.create_group("測試群組1")
+    g2 = await db.create_group("測試群組2")
+    await db.add_item_to_group(g1.id, "2330", "台積電", "TSE", "STOCK")
+    await db.add_item_to_group(g2.id, "2330", "台積電", "TSE", "STOCK")
+    await db.add_item_to_group(g1.id, "2454", "聯發科", "TSE", "STOCK")
+
+    assert "2330" in await db.get_all_subscribed_codes()
+    assert "2454" in await db.get_all_subscribed_codes()
+    assert await db.get_paused_codes() == []
+
+    # 全域停止訂閱 2330
+    paused = await db.toggle_code_paused("2330")
+    assert paused is True
+    assert await db.get_paused_codes() == ["2330"]
+    subscribed = await db.get_all_subscribed_codes()
+    assert "2330" not in subscribed
+    assert "2454" in subscribed
+
+    # 再次切換恢復訂閱 2330
+    paused_again = await db.toggle_code_paused("2330")
+    assert paused_again is False
+    assert await db.get_paused_codes() == []
+    assert "2330" in await db.get_all_subscribed_codes()

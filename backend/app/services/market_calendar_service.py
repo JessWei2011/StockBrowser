@@ -202,6 +202,33 @@ def evaluate_tw_market_status(yahoo_market_status: str | None = None) -> Dict[st
     }
 
 
+def is_tw_trading_day(target_date: datetime.date | None = None) -> bool:
+    """判定指定日期（預設為今日台北時間）是否為台股交易日（排除週末、國定假日及當日緊急休市）。"""
+    tz_tw = datetime.timezone(datetime.timedelta(hours=8))
+    now_tw = datetime.datetime.now(tz_tw)
+    d = target_date if target_date is not None else now_tw.date()
+    if d.isoweekday() >= 6:
+        return False
+    holidays = get_tw_annual_holidays()
+    if d.strftime("%Y-%m-%d") in holidays:
+        return False
+    if d == now_tw.date():
+        is_twse_closed, _, _ = check_twse_emergency_closure()
+        if is_twse_closed:
+            return False
+    return True
+
+
+def is_chart_live_window(now_tw: datetime.datetime | None = None) -> bool:
+    """判定是否處於圖表即時熱層窗口（交易日 09:00:00–13:35:00，涵蓋 13:31–13:33 暫緩收盤）。"""
+    tz_tw = datetime.timezone(datetime.timedelta(hours=8))
+    dt = now_tw if now_tw is not None else datetime.datetime.now(tz_tw)
+    if not is_tw_trading_day(dt.date()):
+        return False
+    hms = (dt.hour, dt.minute, dt.second)
+    return (9, 0, 0) <= hms <= (13, 35, 0)
+
+
 def evaluate_txf_market_status(yahoo_market_status: str | None = None) -> Dict[str, Any]:
     """計算台指期貨（全天盤）開休市狀態。"""
     today_taipei = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))

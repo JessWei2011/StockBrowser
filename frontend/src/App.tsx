@@ -13,6 +13,7 @@ import {
   fetchAnnouncements,
   fetchStockIndicators,
   setActiveGroup,
+  togglePauseSubscription,
 } from './services/api';
 import { wsClient } from './services/websocket';
 import { Header } from './components/Header';
@@ -49,6 +50,7 @@ export const App: React.FC = () => {
     return firstWatchlist?.id || cachedBootstrap.groups[0]?.id || null;
   });
   const [quotes, setQuotes] = useState<Record<string, QuoteState>>(() => cachedBootstrap?.quotes || {});
+  const [pausedCodes, setPausedCodes] = useState<Set<string>>(() => new Set(cachedBootstrap?.pausedCodes || []));
   const [positions, setPositions] = useState<StockPosition[]>(() => cachedBootstrap?.positions || []);
   const [dirtyCodes, setDirtyCodes] = useState<Set<string>>(new Set());
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -78,6 +80,7 @@ export const App: React.FC = () => {
     autoPromptConfirm?: boolean;
   } | null>(null);
   const [selectedChartCode, setSelectedChartCode] = useState<string | null>(null);
+  const [klineBackfillSeq, setKlineBackfillSeq] = useState(0);
   // 支援獨立新分頁直接開啟個股全螢幕技術分析走勢圖 (?chart=2330 或 ?stock=2330)
   const [standaloneChartCode, setStandaloneChartCode] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -105,7 +108,7 @@ export const App: React.FC = () => {
     loggedIn: false,
     lastQuoteTime: null,
     subscribedCount: 0,
-    maxAllowed: 200,
+    maxAllowed: 96,
     isMarketOpen: false,
     marketMode: 'auto',
   });
@@ -230,6 +233,7 @@ export const App: React.FC = () => {
         const data = await fetchBootstrap();
         saveBootstrapCache(data);
         setGroups(data.groups);
+        setPausedCodes(new Set(data.pausedCodes || []));
         setQuotes((prev) => ({ ...prev, ...data.quotes }));
         if (data.announcements) {
           setAnnouncements(data.announcements);
@@ -313,6 +317,17 @@ export const App: React.FC = () => {
           flashTimerRef.current = window.setTimeout(() => {
             setDirtyCodes(new Set());
           }, 700);
+        }
+      } else if (msg.type === 'kline_backfilled') {
+        setKlineBackfillSeq((s) => s + 1);
+        if (msg.code) {
+          fetchStockIndicators([msg.code])
+            .then((res) => {
+              if (res && Object.keys(res).length > 0) {
+                setIndicators((prev) => ({ ...prev, ...res }));
+              }
+            })
+            .catch(() => {});
         }
       } else if (msg.type === 'watchlist_changed') {
         // 自選清單異動：防抖 400ms 避免短時間並發請求風暴
@@ -439,7 +454,9 @@ export const App: React.FC = () => {
     meta?: { name?: string; exchange?: string; securityType?: string }
   ) => {
     if (!activeGroup) return;
-    const cleanCode = code.trim().toUpperCase();
+    const rawCode = code.trim();
+    const isDivider = rawCode.startsWith('/') || meta?.securityType === 'DIVIDER';
+    const cleanCode = isDivider ? `/${rawCode.replace(/^\/+/, '').trim()}` : rawCode.toUpperCase();
 
     // 1. 本地防呆檢查：系統群組保護（財神金庫與財神簿為券商自動同步持股，不可手動新增；選手區則開放手動與星號新增）
     if (activeGroup.id === 'g-wealth' || activeGroup.id === 'g-vault' || activeGroup.name === '財神簿' || activeGroup.name === '財神庫' || activeGroup.name === '財神金庫') {
@@ -448,13 +465,15 @@ export const App: React.FC = () => {
 
     // 2. 本地重複檢查
     if (activeGroup.items.some((it) => it.code === cleanCode)) {
-      throw new Error(`商品 ${cleanCode} 已在此自選組合「${activeGroup.name}」中`);
+      throw new Error(`${isDivider ? '分隔標籤' : '商品'} ${cleanCode} 已在此自選組合「${activeGroup.name}」中`);
     }
 
-    // 3. 訂閱配額檢查
-    const allCurrentCodes = new Set(groups.flatMap((g) => g.items.map((i) => i.code)));
-    if (!allCurrentCodes.has(cleanCode) && upstream.subscribedCount >= upstream.maxAllowed) {
-      throw new Error(`已達到自選股上限 (${upstream.maxAllowed} 檔)，無法再訂閱新商品`);
+    // 3. 訂閱配額檢查（產業分隔標籤不佔用永豐 API 訂閱額度）
+    if (!isDivider) {
+      const allCurrentCodes = new Set(groups.flatMap((g) => g.items.map((i) => i.code)));
+      if (!allCurrentCodes.has(cleanCode) && upstream.subscribedCount >= upstream.maxAllowed) {
+        throw new Error(`已達到自選股上限 (${upstream.maxAllowed} 檔)，無法再訂閱新商品`);
+      }
     }
 
     // 4. 建立暫時性樂觀項目
@@ -556,6 +575,40 @@ export const App: React.FC = () => {
         })
       );
       throw err;
+    }
+  };
+
+  // 全域切換個股即時報價訂閱狀態（停止訂閱 / 恢復訂閱）
+  const handleTogglePauseSubscription = async (code: string) => {
+    const norm = code.trim().toUpperCase();
+    const wasPaused = pausedCodes.has(norm);
+
+    // 樂觀更新 UI
+    setPausedCodes((prev) => {
+      const next = new Set(prev);
+      if (wasPaused) {
+        next.delete(norm);
+      } else {
+        next.add(norm);
+      }
+      return next;
+    });
+
+    try {
+      const res = await togglePauseSubscription(norm);
+      setPausedCodes(new Set(res.pausedCodes || []));
+    } catch (err) {
+      // 失敗時回滾
+      setPausedCodes((prev) => {
+        const next = new Set(prev);
+        if (wasPaused) {
+          next.add(norm);
+        } else {
+          next.delete(norm);
+        }
+        return next;
+      });
+      console.error('Failed to toggle subscription pause:', err);
     }
   };
 
@@ -899,7 +952,7 @@ export const App: React.FC = () => {
   // 獨立新分頁全螢幕個股技術分析圖渲染
   if (standaloneChartCode) {
     const urlParams = new URLSearchParams(window.location.search);
-    const initialTab = (urlParams.get('tab') as any) || 'chips';
+    const initialTab = (urlParams.get('tab') as any) || 'kd';
     const quote = quotes[standaloneChartCode];
     const currentPrice = quote?.last ?? null;
     const changePercent = quote?.changePercent ?? null;
@@ -944,6 +997,15 @@ export const App: React.FC = () => {
           changePercent={changePercent}
           oddLotPrice={oddLotPrice}
           previousClose={previousClose}
+          open={quote?.open ?? null}
+          high={quote?.high ?? null}
+          low={quote?.low ?? null}
+          totalVolume={quote?.totalVolume ?? null}
+          isSimulated={quote?.isSimulated ?? false}
+          dataStatus={quote?.dataStatus}
+          isChartLiveWindow={upstream.isChartLiveWindow}
+          twMarketCalendar={marketCalendar}
+          backfillTrigger={klineBackfillSeq}
           initialTab={initialTab}
         />
       </div>
@@ -1323,6 +1385,8 @@ export const App: React.FC = () => {
                 onToggleCandidate={handleToggleCandidate}
                 quickTrackedCodes={quickTrackedCodes}
                 onToggleQuickTrack={handleToggleQuickTrack}
+                pausedCodes={pausedCodes}
+                onTogglePauseSubscription={handleTogglePauseSubscription}
                 onRemoveItem={handleRemoveStock}
                 onMoveItem={handleMoveStock}
                 onReorderItems={handleReorderItems}
@@ -1340,6 +1404,8 @@ export const App: React.FC = () => {
                 dirtyCodes={dirtyCodes}
                 candidateCodes={candidateCodes}
                 onToggleCandidate={handleToggleCandidate}
+                pausedCodes={pausedCodes}
+                onTogglePauseSubscription={handleTogglePauseSubscription}
                 onRemoveItem={handleRemoveStock}
                 onMoveItem={handleMoveStock}
                 onSelectStock={(code) => setSelectedChartCode(code)}
@@ -1414,6 +1480,15 @@ export const App: React.FC = () => {
         changePercent={selectedChartCode && quotes[selectedChartCode]?.changePercent ? quotes[selectedChartCode].changePercent : null}
         oddLotPrice={selectedChartCode && quotes[selectedChartCode]?.oddLotLast ? quotes[selectedChartCode].oddLotLast : null}
         previousClose={selectedChartCode && quotes[selectedChartCode]?.previousClose ? quotes[selectedChartCode].previousClose : null}
+        open={selectedChartCode ? (quotes[selectedChartCode]?.open ?? null) : null}
+        high={selectedChartCode ? (quotes[selectedChartCode]?.high ?? null) : null}
+        low={selectedChartCode ? (quotes[selectedChartCode]?.low ?? null) : null}
+        totalVolume={selectedChartCode ? (quotes[selectedChartCode]?.totalVolume ?? null) : null}
+        isSimulated={selectedChartCode ? (quotes[selectedChartCode]?.isSimulated ?? false) : false}
+        dataStatus={selectedChartCode ? quotes[selectedChartCode]?.dataStatus : undefined}
+        isChartLiveWindow={upstream.isChartLiveWindow}
+        twMarketCalendar={marketCalendar}
+        backfillTrigger={klineBackfillSeq}
       />
 
       <InvestmentCalendarModal
@@ -1428,6 +1503,7 @@ export const App: React.FC = () => {
         initialTab={marketModalTab}
         twIndices={marketIndices}
         twMarketStatus={twMarketBadge}
+        isChartLiveWindow={upstream.isChartLiveWindow}
         theme={theme}
       />
 

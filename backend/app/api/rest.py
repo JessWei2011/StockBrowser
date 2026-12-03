@@ -1,4 +1,7 @@
 import asyncio
+import logging
+import os
+import re
 from typing import Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Query
@@ -44,10 +47,12 @@ from backend.app.repositories.db import (
     delete_smart_order,
 )
 
+logger = logging.getLogger("rest")
 router = APIRouter(prefix="/api/v1")
 
 @router.get("/health")
 async def health_check():
+    from backend.app.services.kline_backfill import kline_backfill
     server_ver = quote_store.get_server_version()
     return {
         "status": "ok",
@@ -57,7 +62,8 @@ async def health_check():
             "loggedIn": shioaji_adapter.is_logged_in,
             "lastQuoteTime": shioaji_adapter.last_quote_time,
             "subscribedCount": len(shioaji_adapter.subscribed_codes),
-        }
+        },
+        **kline_backfill.get_health_metrics(),
     }
 
 @router.get("/bootstrap")
@@ -127,25 +133,26 @@ async def add_item(group_id: str, body: AddItemRequest):
     try:
         item = await watchlist_service.add_item(group_id, code)
 
-        # 立即在背景非同步預生成該個股的 StockCenter 技術分析報告，確保點擊 K 線時無需等待
-        async def _bg_prefetch(c: str):
-            try:
-                from backend.app.services.stock_chart_service import find_stock_report_path, is_report_stale, generate_stock_report_via_stockcenter, is_etf_or_bond
-                if is_etf_or_bond(c):
-                    return
-                p = await asyncio.to_thread(find_stock_report_path, c)
-                if not p or not os.path.exists(p) or is_report_stale(p):
-                    logger.info(f"Background pre-fetching StockCenter report for newly added stock {c}...")
-                    await asyncio.to_thread(generate_stock_report_via_stockcenter, c)
-            except Exception as ex:
-                logger.warning(f"Background prefetch failed for {c}: {ex}")
+        if not code.strip().startswith("/"):
+            # 立即在背景非同步預生成該個股的 StockCenter 技術分析報告，確保點擊 K 線時無需等待
+            async def _bg_prefetch(c: str):
+                try:
+                    from backend.app.services.stock_chart_service import find_stock_report_path, is_report_stale, generate_stock_report_via_stockcenter, is_etf_or_bond
+                    if is_etf_or_bond(c):
+                        return
+                    p = await asyncio.to_thread(find_stock_report_path, c)
+                    if not p or not os.path.exists(p) or is_report_stale(p):
+                        logger.info(f"Background pre-fetching StockCenter report for newly added stock {c}...")
+                        await asyncio.to_thread(generate_stock_report_via_stockcenter, c)
+                except Exception as ex:
+                    logger.warning(f"Background prefetch failed for {c}: {ex}")
 
-        asyncio.create_task(_bg_prefetch(code))
+            asyncio.create_task(_bg_prefetch(code))
 
-        # 立即在背景非同步預生成該個股的 AI 筆記（業務/客戶/AI交會點）
-        from backend.app.services.ai_note_service import ai_note_service
-        stock_name = item.name if item else ""
-        asyncio.create_task(ai_note_service.ensure_note(code, stock_name))
+            # 立即在背景非同步預生成該個股的 AI 筆記（業務/客戶/AI交會點）
+            from backend.app.services.ai_note_service import ai_note_service
+            stock_name = item.name if item else ""
+            asyncio.create_task(ai_note_service.ensure_note(code, stock_name))
 
         return item
     except KeyError as e:
@@ -162,17 +169,24 @@ async def add_item(group_id: str, body: AddItemRequest):
             raise HTTPException(status_code=404, detail="自選群組不存在")
         raise HTTPException(status_code=500, detail=str(e))
 
-@router.delete("/groups/{group_id}/items/{code}")
-async def remove_item(group_id: str, code: str):
+@router.delete("/groups/{group_id}/items/{code:path}")
+async def remove_item(group_id: str, code: str, code_q: Optional[str] = Query(None, alias="code")):
     if group_id in ("g-vault", "g-wealth"):
         raise HTTPException(status_code=400, detail="『財神金庫』與『財神簿』由永豐 API 持股自動同步，無法手動刪除")
-    await watchlist_service.remove_item(group_id, code)
+    target_code = code_q if code_q is not None else code
+    await watchlist_service.remove_item(group_id, target_code)
     return {"status": "ok"}
 
 @router.patch("/groups/{group_id}/items/order")
 async def reorder_items(group_id: str, body: ReorderItemsRequest):
     await watchlist_service.reorder_items(group_id, body.codes)
     return {"status": "ok"}
+
+@router.post("/subscriptions/{code}/toggle-pause")
+async def toggle_pause_subscription(code: str):
+    if not code.strip():
+        raise HTTPException(status_code=400, detail="Stock code cannot be empty")
+    return await watchlist_service.toggle_pause_subscription(code)
 
 @router.get("/instruments/search", response_model=list[InstrumentSearchResult])
 async def search_instruments(q: str = Query("", min_length=1)):
@@ -229,9 +243,12 @@ async def refresh_system_quotes(force_reconnect: bool = False):
     return {"status": "ok", "message": "Contracts, snapshots, indices, and positions refreshed", "reconnected": force_reconnect}
 
 @router.get("/charts/{code}")
-async def get_stock_chart(code: str):
-    import asyncio
-    from backend.app.services.stock_chart_service import parse_stock_report, INDEX_CODE_MAP
+async def get_stock_chart(
+    code: str,
+    interval: str = Query("1d"),
+    lite: bool = Query(False),
+):
+    from backend.app.services.stock_chart_service import parse_stock_report, get_60m_chart_data, INDEX_CODE_MAP
     # 嘗試從即時記憶體快取或指數行情中獲取當日即時報價
     live_quote = None
     try:
@@ -308,7 +325,13 @@ async def get_stock_chart(code: str):
     except Exception as e:
         logger.warning(f"Failed to fetch live quote for chart {code}: {e}")
 
-    chart_data = await asyncio.to_thread(parse_stock_report, code, live_quote)
+    if interval == "60m":
+        chart_data = await asyncio.to_thread(get_60m_chart_data, code, live_quote, lite)
+        if not chart_data:
+            raise HTTPException(status_code=404, detail=f"60m chart data not found for {code}")
+        return chart_data
+
+    chart_data = await asyncio.to_thread(parse_stock_report, code, live_quote, True, True, lite)
     if not chart_data:
         raise HTTPException(status_code=404, detail=f"Stock {code} report not found in StockCenter")
     return chart_data
@@ -328,7 +351,10 @@ async def get_stock_indicators(codes: str = Query("")):
     if not code_list:
         from backend.app.repositories.db import get_all_groups
         groups = await get_all_groups()
-        code_list = list({it.code for g in groups for it in g.items})
+        code_list = list({
+            it.code for g in groups for it in g.items
+            if it.securityType != "DIVIDER" and not it.code.startswith("/")
+        })
     return await asyncio.to_thread(get_multiple_stocks_ma_summary, code_list)
 
 @router.post("/orders/place")

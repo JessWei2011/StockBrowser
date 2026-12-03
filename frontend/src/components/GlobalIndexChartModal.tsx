@@ -1,8 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as echarts from 'echarts';
-import type { StockChartData, KlineBar } from '../types';
+import type { StockChartData, KlineBar, MarketCalendarStatus } from '../types';
 import { fetchStockChart } from '../services/api';
-import { getCalculatedKD, type KdPeriod } from '../utils/kdIndicator';
+import { getCalculatedKD, getCalculatedVolumeMA, type KdPeriod } from '../utils/kdIndicator';
+import {
+  formatChartAxisDate,
+  mergeLiveQuoteToKlineBars,
+  resolveIsChartLiveWindow,
+} from '../utils/liveKlineUtils';
 
 interface PriceBadgeItem {
   key: string;
@@ -176,6 +181,25 @@ function updateRightPriceBadges(
     }
   }
 
+  // 計算最新 K 棒的 X 軸像素位置與單根寬度間距，讓標籤緊鄰當日 K 棒右側且放大時也不遮住 K 棒
+  const domWidth = dom.clientWidth || 760;
+  const maxLeft = Math.max(48, domWidth - 78 - 78);
+  let leftPx = maxLeft;
+  try {
+    const lastBarX = chart.convertToPixel({ xAxisIndex: 0 }, kline.length - 1);
+    if (lastBarX != null && !isNaN(lastBarX)) {
+      let barStep = 0;
+      if (kline.length >= 2) {
+        const prevBarX = chart.convertToPixel({ xAxisIndex: 0 }, kline.length - 2);
+        if (prevBarX != null && !isNaN(prevBarX)) {
+          barStep = Math.abs(lastBarX - prevBarX);
+        }
+      }
+      const offset = Math.max(26, Math.round(barStep * 0.5 + 10));
+      leftPx = Math.max(48, Math.min(maxLeft, Math.round(lastBarX + offset)));
+    }
+  } catch (_) {}
+
   let html = '';
   for (let i = 0; i < count; i++) {
     const it = validItems[i];
@@ -184,7 +208,7 @@ function updateRightPriceBadges(
     const tagHtml = it.tag ? `<span class="badge-tag">${it.tag}</span>` : '';
     const fontWeight = it.isBold ? '800' : '700';
 
-    html += `<div class="echart-price-badge-item" style="top:${topPx}px; background-color:${it.color}; font-weight:${fontWeight};">` +
+    html += `<div class="echart-price-badge-item" style="top:${topPx}px; left:${leftPx}px; background-color:${it.color}; font-weight:${fontWeight};">` +
       tagHtml +
       `<span class="badge-text">${it.text}</span>` +
       `</div>`;
@@ -246,49 +270,6 @@ function getCalculatedRSI(kline: KlineBar[]) {
   }
 
   return { rsi6Vals, rsi12Vals };
-}
-
-/** 計算標準 MACD(12, 26, 9) 指標 (快線 DIF, 慢線 DEM, 柱狀 OSC) */
-function getCalculatedMACD(kline: KlineBar[]) {
-  const n = kline.length;
-  const difVals: (number | null)[] = new Array(n).fill(null);
-  const demVals: (number | null)[] = new Array(n).fill(null);
-  const oscVals: (number | null)[] = new Array(n).fill(null);
-
-  const hasBackend = kline.filter((k) => k.macd_dif != null).length > n * 0.7;
-  if (hasBackend) {
-    kline.forEach((k, i) => {
-      difVals[i] = k.macd_dif ?? null;
-      demVals[i] = k.macd_dem ?? null;
-      oscVals[i] = k.macd_hist ?? null;
-    });
-    return { difVals, demVals, oscVals };
-  }
-
-  if (n < 2) return { difVals, demVals, oscVals };
-  let ema12 = kline[0].close;
-  let ema26 = kline[0].close;
-  const a12 = 2.0 / 13.0;
-  const a26 = 2.0 / 27.0;
-  const a9 = 2.0 / 10.0;
-  const tempDif: number[] = [];
-
-  for (let i = 0; i < n; i++) {
-    const c = kline[i].close;
-    ema12 = c * a12 + ema12 * (1.0 - a12);
-    ema26 = c * a26 + ema26 * (1.0 - a26);
-    tempDif.push(ema12 - ema26);
-  }
-
-  let dem = tempDif[0];
-  for (let i = 0; i < n; i++) {
-    const d = tempDif[i];
-    dem = d * a9 + dem * (1.0 - a9);
-    difVals[i] = Math.round(d * 100) / 100;
-    demVals[i] = Math.round(dem * 100) / 100;
-    oscVals[i] = Math.round((d - dem) * 100) / 100;
-  }
-  return { difVals, demVals, oscVals };
 }
 
 /** 計算標準 DMI(14) 趨向指標 (+DI, -DI, ADX) */
@@ -377,6 +358,12 @@ interface GlobalIndexChartModalProps {
   currentPrice?: number | null;
   change?: number | null;
   changePercent?: number | null;
+  open?: number | null;
+  high?: number | null;
+  low?: number | null;
+  volumeAmount?: number | null;
+  twMarketStatus?: MarketCalendarStatus | null;
+  isChartLiveWindow?: boolean;
   statusLabel?: string;
   statusClass?: string;
   theme?: 'light' | 'dark';
@@ -390,6 +377,12 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
   currentPrice: propPrice,
   change: propChange,
   changePercent: propChangePercent,
+  open: propOpen,
+  high: propHigh,
+  low: propLow,
+  volumeAmount: propVolumeAmount,
+  twMarketStatus,
+  isChartLiveWindow,
   statusLabel,
   statusClass = 'open',
   theme,
@@ -402,14 +395,17 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
   const [showMA, setShowMA] = useState(true);
   const [showBoll, setShowBoll] = useState(false);
   const [activeRange, setActiveRange] = useState<'1Y' | '2Y' | '6M' | '3M'>('3M');
-  const [subIndicator, setSubIndicator] = useState<'vol' | 'kd' | 'macd' | 'rsi' | 'dmi'>('vol');
+  const [subIndicator, setSubIndicator] = useState<'vol' | 'kd' | 'rsi' | 'dmi' | 'margin'>('vol');
   const [kdPeriod, setKdPeriod] = useState<KdPeriod>('daily');
+  const [klineInterval, setKlineInterval] = useState<'1d' | '60m'>('1d');
 
   const mainChartRef = useRef<HTMLDivElement | null>(null);
   const mainInstanceRef = useRef<echarts.ECharts | null>(null);
   const zoomRangeRef = useRef<{ start: number; end: number } | null>(null);
+  const structKeyRef = useRef<string>('');
+  const canLiveUpdate = resolveIsChartLiveWindow(isChartLiveWindow, twMarketStatus);
 
-  // 載入技術分析 K 線數據（開盤交易時段每 15 秒自動刷新）
+  // 載入技術分析 K 線數據（支援 AbortController 取消舊請求）
   useEffect(() => {
     if (!isOpen || !code) {
       setData(null);
@@ -419,16 +415,21 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
     }
 
     let isMounted = true;
+    const controller = new AbortController();
+    zoomRangeRef.current = null;
     const load = (isInitial: boolean) => {
-      if (isInitial) setLoading(true);
-      fetchStockChart(code)
+      if (isInitial) {
+        setLoading(true);
+        setError(null);
+      }
+      fetchStockChart(code, klineInterval, controller.signal)
         .then((res: StockChartData) => {
-          if (!isMounted) return;
+          if (!isMounted || controller.signal.aborted) return;
           setData(res);
           if (isInitial) setLoading(false);
         })
         .catch((err: any) => {
-          if (!isMounted) return;
+          if (!isMounted || controller.signal.aborted || err?.name === 'AbortError') return;
           if (isInitial) {
             console.error(`Failed to load index chart for ${code}:`, err);
             setError(err.message || '載入走勢圖失敗');
@@ -438,13 +439,30 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
     };
 
     load(true);
-    const timer = setInterval(() => load(false), 15000);
 
     return () => {
       isMounted = false;
-      clearInterval(timer);
+      controller.abort();
     };
-  }, [isOpen, code]);
+  }, [isOpen, code, klineInterval]);
+
+  const liveMergedData = useMemo<StockChartData | null>(() => {
+    if (!data) return null;
+    const mergedBars = mergeLiveQuoteToKlineBars(
+      data.kline || [],
+      {
+        last: propPrice,
+        open: propOpen,
+        high: propHigh,
+        low: propLow,
+        totalVolume: propVolumeAmount,
+      },
+      klineInterval,
+      canLiveUpdate
+    );
+    if (mergedBars === data.kline) return data;
+    return { ...data, kline: mergedBars, isAppendedToday: true };
+  }, [data, propPrice, propOpen, propHigh, propLow, propVolumeAmount, klineInterval, canLiveUpdate]);
 
   // 當外部即時報價更新時，微調最新一根 K 棒
   useEffect(() => {
@@ -493,17 +511,35 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
     zoomRangeRef.current = { start, end };
   };
 
-  // 繪製 ECharts
+  // 關閉或切換 dom 時才釋放 ECharts instance，禁止於 1Hz 數據更新時重建畫布
   useEffect(() => {
-    if (!data || !mainChartRef.current || !isOpen) return;
-
-    // 銷毀舊 instance 避免記憶體洩漏
-    if (mainInstanceRef.current && !mainInstanceRef.current.isDisposed()) {
-      mainInstanceRef.current.dispose();
+    if (!isOpen) {
+      if (mainInstanceRef.current && !mainInstanceRef.current.isDisposed()) {
+        mainInstanceRef.current.dispose();
+      }
+      mainInstanceRef.current = null;
+      structKeyRef.current = '';
     }
+  }, [isOpen]);
 
-    const chart = echarts.init(mainChartRef.current);
-    mainInstanceRef.current = chart;
+  // 繪製 ECharts（重用 mainInstanceRef.current + setOption 增量更新）
+  useEffect(() => {
+    if (!liveMergedData || !mainChartRef.current || !isOpen) return;
+    const data = liveMergedData;
+
+    if (
+      mainInstanceRef.current &&
+      (mainInstanceRef.current.isDisposed() || mainInstanceRef.current.getDom() !== mainChartRef.current)
+    ) {
+      if (!mainInstanceRef.current.isDisposed()) {
+        mainInstanceRef.current.dispose();
+      }
+      mainInstanceRef.current = null;
+    }
+    if (!mainInstanceRef.current) {
+      mainInstanceRef.current = echarts.init(mainChartRef.current);
+    }
+    const chart = mainInstanceRef.current;
 
     const isDark = (theme ?? document.documentElement.getAttribute('data-theme')) === 'dark';
     const upColor = '#ef4444'; // 台股標準紅漲
@@ -532,12 +568,24 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
     const bollMid = kline.map((k: KlineBar) => k.boll_mid ?? null);
     const bollDown = kline.map((k: KlineBar) => k.boll_down ?? null);
 
-    // 檢查是否有歷史成交量/額資料
+    // 檢查是否有歷史成交量/額資料與大盤融資資料
     const hasVolumeData = kline.some((k: KlineBar) => (k.volume ?? 0) > 0);
-    // 是否顯示副圖 (成交量/額、KD、MACD、RSI 或 DMI)
-    const hasSubChart = (subIndicator === 'vol' && hasVolumeData) || ['kd', 'macd', 'rsi', 'dmi'].includes(subIndicator);
+    const hasMarketMargin = Boolean(
+      (code === 'IX0001' || code === 'IX0043' || code === 'TSE' || code === '^TWII' || code === 'MKT01') &&
+        klineInterval === '1d' &&
+        data.margin &&
+        data.margin.length > 0
+    );
+    const effectiveSubIndicator = subIndicator === 'margin' && !hasMarketMargin ? 'vol' : subIndicator;
+    // 是否顯示副圖 (成交量/額、大盤融資、KD、RSI 或 DMI)
+    const hasSubChart =
+      (effectiveSubIndicator === 'vol' && hasVolumeData) ||
+      (effectiveSubIndicator === 'margin' && hasMarketMargin) ||
+      ['kd', 'rsi', 'dmi'].includes(effectiveSubIndicator);
     // 是否為台股市場（加權或櫃買），單位為億元；其他市場若有量則以量為單位
-    const isTwMarket = code === 'IX0001' || code === 'IX0043' || code === 'TSE' || code === 'OTC' || code === '^TWII' || code === 'MKT01' || code === 'MKT02';
+    const isTwMarket = Boolean(
+      code && ['IX0001', 'IX0043', 'TSE', 'OTC', '^TWII', '^TWOII', 'MKT01', 'MKT02'].includes(code.toUpperCase())
+    );
     const volumeUnitLabel = isTwMarket ? '億元' : '量';
 
     const volumes = kline.map((k: KlineBar) => {
@@ -676,26 +724,78 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
       );
     }
 
-    // 取得/計算副圖 KD、RSI、MACD 與 DMI 指標數值 (確保大盤指數與任何缺漏 K 棒均有完整數值)
-    const { kVals, dVals } = getCalculatedKD(kline, kdPeriod);
-    const kdLabelPrefix = kdPeriod === 'weekly' ? '週' : '日';
+    // 取得/計算副圖 KD、RSI 與 DMI 指標數值 (確保大盤指數與任何缺漏 K 棒均有完整數值)
+    const effectiveKdPeriod: KdPeriod = klineInterval === '60m' ? 'daily' : kdPeriod;
+    const { kVals, dVals } = getCalculatedKD(kline, effectiveKdPeriod);
+    const kdLabelPrefix = klineInterval === '60m' ? '60分' : kdPeriod === 'weekly' ? '週' : '日';
     const kSeriesName = `${kdLabelPrefix}K(9)`;
     const dSeriesName = `${kdLabelPrefix}D(9)`;
     const { rsi6Vals, rsi12Vals } = getCalculatedRSI(kline);
-    const { difVals, demVals, oscVals } = getCalculatedMACD(kline);
     const { pdiVals, ndiVals, adxVals } = getCalculatedDMI(kline);
+    const volMa5 = getCalculatedVolumeMA(kline, 5);
+
+    const marginMap = new Map<string, { change: number; balance: number }>();
+    if (data.margin && data.margin.length > 0) {
+      for (const m of data.margin) {
+        marginMap.set(m.date, { change: m.margin_change, balance: m.margin_balance });
+      }
+    }
+    const alignedMargin = kline.map((k: KlineBar) => marginMap.get(k.date) ?? null);
 
     // 副圖系列
-    if (subIndicator === 'vol' && hasVolumeData) {
-      seriesList.push({
-        name: isTwMarket ? '成交額' : '成交量',
-        type: 'bar',
-        xAxisIndex: 1,
-        yAxisIndex: 1,
-        data: volumes,
-        barMaxWidth: 35,
-      });
-    } else if (subIndicator === 'kd') {
+    if (effectiveSubIndicator === 'vol' && hasVolumeData) {
+      seriesList.push(
+        {
+          name: isTwMarket ? '成交額' : '成交量',
+          type: 'bar',
+          xAxisIndex: 1,
+          yAxisIndex: 1,
+          data: volumes,
+          barMaxWidth: 35,
+        },
+        {
+          name: isTwMarket ? '成交額5MA' : '成交量5MA',
+          type: 'line',
+          xAxisIndex: 1,
+          yAxisIndex: 1,
+          data: volMa5,
+          smooth: true,
+          showSymbol: false,
+          lineStyle: { width: 1.3, color: '#eab308' },
+          z: 4,
+        }
+      );
+    } else if (effectiveSubIndicator === 'margin' && hasMarketMargin) {
+      seriesList.push(
+        {
+          name: '大盤融資增減',
+          type: 'bar',
+          xAxisIndex: 1,
+          yAxisIndex: 1,
+          data: alignedMargin.map((m) =>
+            m
+              ? {
+                  value: m.change,
+                  itemStyle: { color: m.change >= 0 ? '#ef4444' : '#10b981' },
+                }
+              : null
+          ),
+          barMaxWidth: 28,
+        },
+        {
+          name: '融資餘額',
+          type: 'line',
+          xAxisIndex: 1,
+          yAxisIndex: 2,
+          data: alignedMargin.map((m) => (m ? m.balance : null)),
+          smooth: true,
+          showSymbol: false,
+          connectNulls: true,
+          lineStyle: { width: 1.8, color: '#f59e0b' },
+          z: 4,
+        }
+      );
+    } else if (effectiveSubIndicator === 'kd') {
       const kOver80 = kVals.map((v) => (v != null ? (v > 80 ? v : 80) : null));
       const kUnder20 = kVals.map((v) => (v != null ? (v < 20 ? v : 20) : null));
 
@@ -767,48 +867,7 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
           z: 2,
         }
       );
-    } else if (subIndicator === 'macd') {
-      seriesList.push(
-        {
-          name: 'OSC (柱狀)',
-          type: 'bar',
-          xAxisIndex: 1,
-          yAxisIndex: 1,
-          data: oscVals.map((v) => (v != null ? {
-            value: v,
-            itemStyle: { color: v >= 0 ? '#ef4444' : '#10b981' },
-          } : null)),
-          barMaxWidth: 6,
-          markLine: {
-            symbol: 'none',
-            silent: true,
-            data: [
-              { yAxis: 0, lineStyle: { color: isDark ? '#475569' : '#cbd5e1', type: 'dashed', width: 0.8 }, label: { formatter: '0軸', position: 'insideStartTop', fontSize: 9, color: textColor } },
-            ],
-          },
-        },
-        {
-          name: 'DIF (快線)',
-          type: 'line',
-          xAxisIndex: 1,
-          yAxisIndex: 1,
-          data: difVals,
-          smooth: true,
-          showSymbol: false,
-          lineStyle: { color: '#2962FF', width: 1.8 },
-        },
-        {
-          name: 'MACD (慢線)',
-          type: 'line',
-          xAxisIndex: 1,
-          yAxisIndex: 1,
-          data: demVals,
-          smooth: true,
-          showSymbol: false,
-          lineStyle: { color: '#FF6D00', width: 1.8 },
-        }
-      );
-    } else if (subIndicator === 'rsi') {
+    } else if (effectiveSubIndicator === 'rsi') {
       const rsi6Over80 = rsi6Vals.map((v) => (v != null ? (v > 80 ? v : 80) : null));
       const rsi6Under20 = rsi6Vals.map((v) => (v != null ? (v < 20 ? v : 20) : null));
 
@@ -881,7 +940,7 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
           z: 2,
         }
       );
-    } else if (subIndicator === 'dmi') {
+    } else if (effectiveSubIndicator === 'dmi') {
       seriesList.push(
         {
           name: '+DI (多方)',
@@ -924,6 +983,17 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
       );
     }
 
+    const is60m = klineInterval === '60m';
+    const is60mDayStart = (index: number, value: string) => {
+      if (!value) return false;
+      const curDay = value.split(' ')[0];
+      if (index === 0) return true;
+      const prevVal = expandedDates[index - 1];
+      if (!prevVal) return false;
+      return prevVal.split(' ')[0] !== curDay;
+    };
+    const xAxisInterval = is60m ? is60mDayStart : undefined;
+
     const option: echarts.EChartsOption = {
       animation: false,
       tooltip: {
@@ -950,30 +1020,28 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
           let html = `<div style="font-weight:700;margin-bottom:4px;">${k.date} ｜ ${data.name || code}</div>`;
           html += `<div style="color:${colorHex};font-weight:700;font-size:13px;margin-bottom:2px;">收盤: ${k.close.toLocaleString()} (${isUp ? '+' : ''}${chg.toFixed(2)}, ${chgPct.toFixed(2)}%)</div>`;
           html += `<div>開盤: ${k.open.toLocaleString()} ｜ 最高: ${k.high.toLocaleString()} ｜ 最低: ${k.low.toLocaleString()}</div>`;
-          if (subIndicator === 'vol' && hasVolumeData && (k.volume ?? 0) > 0) {
-            html += `<div style="color:${textColor};font-weight:600;margin-top:2px;">${isTwMarket ? '成交額' : '成交量'}: ${k.volume?.toLocaleString()} ${volumeUnitLabel}</div>`;
-          } else if (subIndicator === 'kd') {
+          if (effectiveSubIndicator === 'vol' && hasVolumeData && (k.volume ?? 0) > 0) {
+            const vMa5 = volMa5[idx];
+            html += `<div style="color:${textColor};font-weight:600;margin-top:2px;">${isTwMarket ? '成交額' : '成交量'}: ${k.volume?.toLocaleString()} ${volumeUnitLabel}${vMa5 != null ? ` <span style="color:#eab308;">｜ 5MA: ${Math.round(vMa5).toLocaleString()}</span>` : ''}</div>`;
+          } else if (effectiveSubIndicator === 'margin' && hasMarketMargin) {
+            const m = alignedMargin[idx];
+            if (m) {
+              const mColor = m.change >= 0 ? '#ef4444' : '#10b981';
+              html += `<div style="margin-top:3px;font-weight:600;"><span style="color:${mColor};">◆ 融資增減: ${m.change >= 0 ? '+' : ''}${m.change.toFixed(2)} 億元</span> ｜ <span style="color:#f59e0b;">◆ 融資餘額: ${m.balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 億元</span></div>`;
+            }
+          } else if (effectiveSubIndicator === 'kd') {
             const kVal = kVals[idx];
             const dVal = dVals[idx];
             const kStr = kVal != null ? kVal.toFixed(1) : '-';
             const dStr = dVal != null ? dVal.toFixed(1) : '-';
             html += `<div style="margin-top:3px;font-weight:600;"><span style="color:#0ea5e9;">◆ ${kSeriesName}: ${kStr}</span> ｜ <span style="color:#f97316;">◆ ${dSeriesName}: ${dStr}</span></div>`;
-          } else if (subIndicator === 'macd') {
-            const dif = difVals[idx];
-            const dem = demVals[idx];
-            const osc = oscVals[idx];
-            const difStr = dif != null ? dif.toFixed(2) : '-';
-            const demStr = dem != null ? dem.toFixed(2) : '-';
-            const oscStr = osc != null ? (osc >= 0 ? `+${osc.toFixed(2)}` : osc.toFixed(2)) : '-';
-            const oscColor = (osc ?? 0) >= 0 ? '#ef4444' : '#10b981';
-            html += `<div style="margin-top:3px;font-weight:600;"><span style="color:#2962FF;">◆ DIF (快線): ${difStr}</span> ｜ <span style="color:#FF6D00;">◆ MACD (慢線): ${demStr}</span> ｜ <span style="color:${oscColor};">◆ OSC (柱狀): ${oscStr}</span></div>`;
-          } else if (subIndicator === 'rsi') {
+          } else if (effectiveSubIndicator === 'rsi') {
             const r6Val = rsi6Vals[idx] ?? k.rsi6;
             const r12Val = rsi12Vals[idx] ?? k.rsi12;
             const r6Str = r6Val != null ? r6Val.toFixed(1) : '-';
             const r12Str = r12Val != null ? r12Val.toFixed(1) : '-';
             html += `<div style="margin-top:3px;font-weight:600;"><span style="color:#0ea5e9;">◆ RSI(6): ${r6Str}</span> ｜ <span style="color:#f97316;">◆ RSI(12): ${r12Str}</span></div>`;
-          } else if (subIndicator === 'dmi') {
+          } else if (effectiveSubIndicator === 'dmi') {
             const pdi = pdiVals[idx];
             const ndi = ndiVals[idx];
             const adx = adxVals[idx];
@@ -1005,7 +1073,7 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
               boundaryGap: false,
               axisLine: { lineStyle: { color: dateBaseLine } },
               axisLabel: { show: false },
-              splitLine: { show: true, lineStyle: { color: gridSplitLine } },
+              splitLine: { show: true, interval: xAxisInterval, lineStyle: { color: gridSplitLine } },
             },
             {
               type: 'category',
@@ -1016,15 +1084,11 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
               axisLabel: {
                 color: textColor,
                 fontSize: 11,
-                formatter: (val: string) => {
-                  if (!val) return '';
-                  if (val.length === 10 && val.includes('-')) {
-                    return val.substring(2).replace(/-/g, '/');
-                  }
-                  return val;
-                },
+                interval: xAxisInterval,
+                hideOverlap: is60m,
+                formatter: (val: string) => formatChartAxisDate(val),
               },
-              splitLine: { show: true, lineStyle: { color: gridSplitLine } },
+              splitLine: { show: true, interval: xAxisInterval, lineStyle: { color: gridSplitLine } },
             },
           ]
         : [
@@ -1036,15 +1100,11 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
               axisLabel: {
                 color: textColor,
                 fontSize: 11,
-                formatter: (val: string) => {
-                  if (!val) return '';
-                  if (val.length === 10 && val.includes('-')) {
-                    return val.substring(2).replace(/-/g, '/');
-                  }
-                  return val;
-                },
+                interval: xAxisInterval,
+                hideOverlap: is60m,
+                formatter: (val: string) => formatChartAxisDate(val),
               },
-              splitLine: { show: true, lineStyle: { color: gridSplitLine } },
+              splitLine: { show: true, interval: xAxisInterval, lineStyle: { color: gridSplitLine } },
             },
           ],
       yAxis: hasSubChart
@@ -1062,49 +1122,70 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
                 formatter: (v: number) => v.toLocaleString(),
               },
             },
-            subIndicator === 'vol'
-              ? {
-                  type: 'value',
-                  scale: true,
-                  gridIndex: 1,
-                  position: 'right',
-                  splitNumber: 2,
-                  axisLine: { show: true, lineStyle: { color: gridBorder } },
-                  splitLine: { show: false },
-                  axisLabel: {
-                    color: textColor,
-                    fontSize: 10,
-                    formatter: (v: number) => (isTwMarket ? `${Math.round(v)}億` : `${v}`),
+            ...(effectiveSubIndicator === 'vol'
+              ? [
+                  {
+                    type: 'value' as const,
+                    scale: true,
+                    gridIndex: 1,
+                    position: 'right' as const,
+                    splitNumber: 2,
+                    axisLine: { show: true, lineStyle: { color: gridBorder } },
+                    splitLine: { show: false },
+                    axisLabel: {
+                      color: textColor,
+                      fontSize: 10,
+                      formatter: (v: number) => (isTwMarket ? `${Math.round(v)}億` : `${v}`),
+                    },
                   },
-                }
-              : subIndicator === 'macd'
-              ? {
-                  type: 'value',
-                  scale: true,
-                  gridIndex: 1,
-                  position: 'right',
-                  splitNumber: 3,
-                  axisLine: { show: true, lineStyle: { color: gridBorder } },
-                  splitLine: { lineStyle: { color: gridSplitLine } },
-                  axisLabel: {
-                    color: textColor,
-                    fontSize: 10,
+                ]
+              : effectiveSubIndicator === 'margin'
+              ? [
+                  {
+                    type: 'value' as const,
+                    scale: true,
+                    gridIndex: 1,
+                    position: 'right' as const,
+                    splitNumber: 2,
+                    axisLine: { show: true, lineStyle: { color: gridBorder } },
+                    splitLine: { lineStyle: { color: gridSplitLine } },
+                    axisLabel: {
+                      color: textColor,
+                      fontSize: 10,
+                      formatter: (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(0)}億`,
+                    },
                   },
-                }
-              : {
-                  type: 'value',
-                  min: 0,
-                  max: 100,
-                  gridIndex: 1,
-                  position: 'right',
-                  splitNumber: 2,
-                  axisLine: { show: true, lineStyle: { color: gridBorder } },
-                  splitLine: { lineStyle: { color: gridSplitLine } },
-                  axisLabel: {
-                    color: textColor,
-                    fontSize: 10,
+                  {
+                    type: 'value' as const,
+                    scale: true,
+                    gridIndex: 1,
+                    position: 'left' as const,
+                    splitNumber: 2,
+                    axisLine: { show: true, lineStyle: { color: gridBorder } },
+                    splitLine: { show: false },
+                    axisLabel: {
+                      color: '#f59e0b',
+                      fontSize: 10,
+                      formatter: (v: number) => `${Math.round(v)}億`,
+                    },
                   },
-                },
+                ]
+              : [
+                  {
+                    type: 'value' as const,
+                    min: 0,
+                    max: 100,
+                    gridIndex: 1,
+                    position: 'right' as const,
+                    splitNumber: 2,
+                    axisLine: { show: true, lineStyle: { color: gridBorder } },
+                    splitLine: { lineStyle: { color: gridSplitLine } },
+                    axisLabel: {
+                      color: textColor,
+                      fontSize: 10,
+                    },
+                  },
+                ]),
           ]
         : [
             {
@@ -1151,7 +1232,10 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
       series: seriesList,
     };
 
-    chart.setOption(option, true);
+    const nextStructKey = `${data.code}|${klineInterval}|${showMA}|${showBoll}|${subIndicator}|${kdPeriod}|${theme}|${kline.length}`;
+    const shouldReplace = structKeyRef.current !== nextStructKey;
+    structKeyRef.current = nextStructKey;
+    chart.setOption(option, shouldReplace);
 
     const dom = mainChartRef.current;
     let badgeRafId: number | null = null;
@@ -1198,11 +1282,8 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
       }
       window.removeEventListener('resize', handleResize);
       chart.off('datazoom', handleDataZoom);
-      if (chart && !chart.isDisposed()) {
-        chart.dispose();
-      }
     };
-  }, [data, isOpen, showMA, showBoll, subIndicator, kdPeriod, theme]);
+  }, [liveMergedData, isOpen, showMA, showBoll, subIndicator, kdPeriod, klineInterval, theme]);
 
   // ESC 鍵關閉支援
   useEffect(() => {
@@ -1247,7 +1328,6 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
             <div className="index-title-info">
               <div className="index-title-row">
                 <span className="index-main-name">{propName || data?.name || code}</span>
-                <span className="index-symbol-pill">{code}</span>
                 <span className={`index-status-pill status-${statusClass}`}>
                   <span className="index-status-dot" />
                   {statusLabel || '大盤指數'}
@@ -1279,6 +1359,26 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
           </div>
 
           <div className="global-index-chart-header-right">
+            {/* K線週期切換 (日K / 60分K) */}
+            <div className="chart-toggle-group">
+              <button
+                type="button"
+                className={`chart-indicator-toggle ${klineInterval === '1d' ? 'active' : ''}`}
+                onClick={() => setKlineInterval('1d')}
+                title="切換為日 K 線"
+              >
+                日K
+              </button>
+              <button
+                type="button"
+                className={`chart-indicator-toggle ${klineInterval === '60m' ? 'active' : ''}`}
+                onClick={() => setKlineInterval('60m')}
+                title="切換為 60 分 K 線"
+              >
+                60分K
+              </button>
+            </div>
+
             {/* 區間快速縮放按鈕 */}
             <div className="chart-range-pill-group">
               <button
@@ -1343,7 +1443,7 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
                 onClick={() => setSubIndicator('vol')}
                 title="副圖顯示 成交額/量"
               >
-                {code === 'IX0001' || code === 'IX0043' || code === 'TSE' || code === 'OTC' ? '成交額' : '成交量'}
+                {code && ['IX0001', 'IX0043', 'TSE', 'OTC', '^TWII', '^TWOII', 'MKT01', 'MKT02'].includes(code.toUpperCase()) ? '成交額' : '成交量'}
               </button>
               <button
                 type="button"
@@ -1353,7 +1453,7 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
               >
                 KD 指標
               </button>
-              {subIndicator === 'kd' && (
+              {subIndicator === 'kd' && klineInterval === '1d' && (
                 <div className="margin-submode-toggles" style={{ marginLeft: '2px' }}>
                   <button
                     type="button"
@@ -1375,14 +1475,6 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
               )}
               <button
                 type="button"
-                className={`chart-indicator-toggle ${subIndicator === 'macd' ? 'active' : ''}`}
-                onClick={() => setSubIndicator('macd')}
-                title="副圖顯示 MACD(12, 26, 9) 指標 (DIF 藍、MACD 橘、OSC 柱狀)"
-              >
-                MACD 指標
-              </button>
-              <button
-                type="button"
                 className={`chart-indicator-toggle ${subIndicator === 'rsi' ? 'active' : ''}`}
                 onClick={() => setSubIndicator('rsi')}
                 title="副圖顯示 RSI(6) 與 RSI(12) 相對強弱指標（含 >80 超買塗紅、<20 超賣塗綠）"
@@ -1397,6 +1489,18 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
               >
                 DMI 趨向
               </button>
+              {(code === 'IX0001' || code === 'TSE' || code === '^TWII' || code === 'MKT01') &&
+                klineInterval === '1d' &&
+                (data?.margin?.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    className={`chart-indicator-toggle ${subIndicator === 'margin' ? 'active' : ''}`}
+                    onClick={() => setSubIndicator('margin')}
+                    title="副圖顯示每日大盤融資增減與融資餘額 (億元)"
+                  >
+                    大盤融資
+                  </button>
+                )}
             </div>
 
             <button
@@ -1432,17 +1536,10 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
           </span>
           {subIndicator === 'kd' && (
             <span className="legend-item legend-sub-kd" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginLeft: '10px', borderLeft: '1px solid rgba(148, 163, 184, 0.3)', paddingLeft: '10px' }}>
-              <span style={{ color: '#0ea5e9', fontWeight: 700 }}>◆ {kdPeriod === 'weekly' ? '週K(9)' : '日K(9)'}</span>
-              <span style={{ color: '#f97316', fontWeight: 700, marginLeft: '6px' }}>◆ {kdPeriod === 'weekly' ? '週D(9)' : '日D(9)'}</span>
+              <span style={{ color: '#0ea5e9', fontWeight: 700 }}>◆ {klineInterval === '60m' ? '60分K(9)' : kdPeriod === 'weekly' ? '週K(9)' : '日K(9)'}</span>
+              <span style={{ color: '#f97316', fontWeight: 700, marginLeft: '6px' }}>◆ {klineInterval === '60m' ? '60分D(9)' : kdPeriod === 'weekly' ? '週D(9)' : '日D(9)'}</span>
               <span style={{ color: '#ef4444', fontSize: '11px', marginLeft: '6px' }}>■ &gt;80超買</span>
               <span style={{ color: '#10b981', fontSize: '11px', marginLeft: '3px' }}>■ &lt;20超賣</span>
-            </span>
-          )}
-          {subIndicator === 'macd' && (
-            <span className="legend-item legend-sub-macd" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginLeft: '10px', borderLeft: '1px solid rgba(148, 163, 184, 0.3)', paddingLeft: '10px' }}>
-              <span style={{ color: '#2962FF', fontWeight: 700 }}>◆ DIF (快線)</span>
-              <span style={{ color: '#FF6D00', fontWeight: 700, marginLeft: '6px' }}>◆ MACD (慢線)</span>
-              <span style={{ color: '#ef4444', fontSize: '11px', marginLeft: '6px' }}>■ OSC柱狀</span>
             </span>
           )}
           {subIndicator === 'rsi' && (
@@ -1458,6 +1555,13 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
               <span style={{ color: '#2962FF', fontWeight: 700 }}>◆ +DI (多方)</span>
               <span style={{ color: '#FF6D00', fontWeight: 700, marginLeft: '6px' }}>◆ -DI (空方)</span>
               <span style={{ color: '#E040FB', fontWeight: 700, marginLeft: '6px' }}>◆ ADX (強度)</span>
+            </span>
+          )}
+          {subIndicator === 'margin' && klineInterval === '1d' && (
+            <span className="legend-item legend-sub-margin" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginLeft: '10px', borderLeft: '1px solid rgba(148, 163, 184, 0.3)', paddingLeft: '10px' }}>
+              <span style={{ color: '#ef4444', fontWeight: 700 }}>■ 融資增加 (億)</span>
+              <span style={{ color: '#10b981', fontWeight: 700, marginLeft: '4px' }}>■ 融資減少 (億)</span>
+              <span style={{ color: '#f59e0b', fontWeight: 700, marginLeft: '6px' }}>◆ 融資餘額 (億)</span>
             </span>
           )}
           <span className="legend-hint">
@@ -1483,8 +1587,9 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
                 className="btn-retry"
                 onClick={() => {
                   if (code) {
+                    setError(null);
                     setLoading(true);
-                    fetchStockChart(code)
+                    fetchStockChart(code, klineInterval)
                       .then((res) => {
                         setData(res);
                         setLoading(false);

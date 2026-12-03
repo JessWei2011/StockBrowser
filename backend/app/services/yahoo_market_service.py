@@ -520,9 +520,9 @@ class YahooMarketService:
 
                     if not target.get("volumeText") and info.get("turnoverM"):
                         try:
-                            amt_raw = float(info["turnoverM"]) * 100_000_000
-                            target["volumeText"] = f"{round(float(info['turnoverM']) / 100.0, 2):,.2f} 億"
-                            target["volumeAmount"] = amt_raw
+                            vol_yi = round(float(info["turnoverM"]) / 100.0, 2)
+                            target["volumeText"] = f"{vol_yi:,.2f} 億"
+                            target["volumeAmount"] = vol_yi
                             updated = True
                         except Exception:
                             pass

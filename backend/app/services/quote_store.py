@@ -5,11 +5,13 @@ import math
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from backend.app.domain.models import QuoteState, DataStatus
 from backend.app.settings import BASE_DIR
 
 logger = logging.getLogger("quote_store")
+
+_UNSET: Any = object()
 
 def get_twse_tick_size(price: float) -> float:
     if price < 10:
@@ -190,7 +192,7 @@ class QuoteStore:
         is_simulated: Optional[bool] = None,
         is_attention: Optional[bool] = None,
         disposition_level: Optional[int] = None,
-        disposition_period: Optional[str] = None,
+        disposition_period: Any = _UNSET,
     ) -> bool:
         """
         更新特定個股報價，若有變動則標記 dirty，增加 revision。
@@ -324,9 +326,11 @@ class QuoteStore:
                 current.dispositionLevel = disposition_level
                 changed = True
 
-            if disposition_period is not None and disposition_period != current.dispositionPeriod:
-                current.dispositionPeriod = disposition_period
-                changed = True
+            if disposition_period is not _UNSET:
+                new_period = disposition_period or None
+                if new_period != current.dispositionPeriod:
+                    current.dispositionPeriod = new_period
+                    changed = True
 
             if changed:
                 current.revision += 1

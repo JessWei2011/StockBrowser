@@ -1,8 +1,13 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
-import type { StockChartData, KlineBar } from '../types';
+import type { StockChartData, KlineBar, MarketCalendarStatus } from '../types';
 import { fetchStockChart } from '../services/api';
-import { getCalculatedKD, type KdPeriod } from '../utils/kdIndicator';
+import { getCalculatedKD, getCalculatedVolumeMA, type KdPeriod } from '../utils/kdIndicator';
+import {
+  formatChartAxisDate,
+  mergeLiveQuoteToKlineBars,
+  resolveIsChartLiveWindow,
+} from '../utils/liveKlineUtils';
 
 interface StockChartDrawerProps {
   code: string | null;
@@ -13,55 +18,22 @@ interface StockChartDrawerProps {
   changePercent?: number | null;
   oddLotPrice?: number | null;
   previousClose?: number | null;
+  open?: number | null;
+  high?: number | null;
+  low?: number | null;
+  totalVolume?: number | null;
+  volumeAmount?: number | null;
+  isSimulated?: boolean;
+  dataStatus?: string;
+  isChartLiveWindow?: boolean;
+  twMarketCalendar?: MarketCalendarStatus | null;
+  backfillTrigger?: number;
   isStandalone?: boolean;
   initialTab?: TabKey;
   onToggleTheme?: () => void;
 }
 
-type TabKey = 'chips' | 'margin' | 'holders' | 'kd' | 'macd' | 'rsi' | 'dmi';
-
-/** 計算標準 MACD(12, 26, 9) 指標 (快線 DIF, 慢線 DEM, 柱狀 OSC) */
-function getCalculatedMACD(kline: KlineBar[]) {
-  const n = kline.length;
-  const difVals: (number | null)[] = new Array(n).fill(null);
-  const demVals: (number | null)[] = new Array(n).fill(null);
-  const oscVals: (number | null)[] = new Array(n).fill(null);
-
-  const hasBackend = kline.filter((k) => k.macd_dif != null).length > n * 0.7;
-  if (hasBackend) {
-    kline.forEach((k, i) => {
-      difVals[i] = k.macd_dif ?? null;
-      demVals[i] = k.macd_dem ?? null;
-      oscVals[i] = k.macd_hist ?? null;
-    });
-    return { difVals, demVals, oscVals };
-  }
-
-  if (n < 2) return { difVals, demVals, oscVals };
-  let ema12 = kline[0].close;
-  let ema26 = kline[0].close;
-  const a12 = 2.0 / 13.0;
-  const a26 = 2.0 / 27.0;
-  const a9 = 2.0 / 10.0;
-  const tempDif: number[] = [];
-
-  for (let i = 0; i < n; i++) {
-    const c = kline[i].close;
-    ema12 = c * a12 + ema12 * (1.0 - a12);
-    ema26 = c * a26 + ema26 * (1.0 - a26);
-    tempDif.push(ema12 - ema26);
-  }
-
-  let dem = tempDif[0];
-  for (let i = 0; i < n; i++) {
-    const d = tempDif[i];
-    dem = d * a9 + dem * (1.0 - a9);
-    difVals[i] = Math.round(d * 100) / 100;
-    demVals[i] = Math.round(dem * 100) / 100;
-    oscVals[i] = Math.round((d - dem) * 100) / 100;
-  }
-  return { difVals, demVals, oscVals };
-}
+type TabKey = 'chips' | 'margin' | 'holders' | 'kd' | 'rsi' | 'dmi';
 
 /** 計算標準 DMI(14) 趨向指標 (+DI, -DI, ADX) */
 function getCalculatedDMI(kline: KlineBar[], period = 14) {
@@ -197,6 +169,7 @@ function getCalculatedRSI(kline: KlineBar[]) {
 
 const BUFFER_DAYS = 20;
 const MIN_VISIBLE_BARS = 4; // 允許放大至僅 4 根 K 棒，細看型態與巨大 K 棒細節
+const DEFAULT_VISIBLE_BARS = 20; // 預設顯示近 20 根 K 棒與指標 (對齊 20 天三大法人籌碼)
 
 /**
  * 依據欲呈現之真實 K 棒數量與未來留白緩衝槽位，計算錨定於最新 K 棒的 dataZoom 範圍
@@ -354,6 +327,25 @@ function updateRightPriceBadges(
     }
   }
 
+  // 計算最新 K 棒的 X 軸像素位置與單根寬度間距，讓標籤緊鄰當日 K 棒右側且放大時也不遮住 K 棒
+  const domWidth = dom.clientWidth || 760;
+  const maxLeft = Math.max(48, domWidth - 78 - 78);
+  let leftPx = maxLeft;
+  try {
+    const lastBarX = chart.convertToPixel({ xAxisIndex: 0 }, kline.length - 1);
+    if (lastBarX != null && !isNaN(lastBarX)) {
+      let barStep = 0;
+      if (kline.length >= 2) {
+        const prevBarX = chart.convertToPixel({ xAxisIndex: 0 }, kline.length - 2);
+        if (prevBarX != null && !isNaN(prevBarX)) {
+          barStep = Math.abs(lastBarX - prevBarX);
+        }
+      }
+      const offset = Math.max(26, Math.round(barStep * 0.5 + 10));
+      leftPx = Math.max(48, Math.min(maxLeft, Math.round(lastBarX + offset)));
+    }
+  } catch (_) {}
+
   let html = '';
   for (let i = 0; i < count; i++) {
     const it = validItems[i];
@@ -362,7 +354,7 @@ function updateRightPriceBadges(
     const tagHtml = it.tag ? `<span class="badge-tag">${it.tag}</span>` : '';
     const fontWeight = it.isBold ? '800' : '700';
 
-    html += `<div class="echart-price-badge-item" style="top:${topPx}px; background-color:${it.color}; font-weight:${fontWeight};">` +
+    html += `<div class="echart-price-badge-item" style="top:${topPx}px; left:${leftPx}px; background-color:${it.color}; font-weight:${fontWeight};">` +
       tagHtml +
       `<span class="badge-text">${it.text}</span>` +
       `</div>`;
@@ -380,16 +372,35 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
   changePercent,
   oddLotPrice,
   previousClose,
+  open,
+  high,
+  low,
+  totalVolume,
+  volumeAmount,
+  isSimulated,
+  dataStatus,
+  isChartLiveWindow,
+  twMarketCalendar,
+  backfillTrigger = 0,
   isStandalone = false,
-  initialTab = 'chips',
+  initialTab = 'kd',
   onToggleTheme,
 }) => {
   const [data, setData] = useState<StockChartData | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
-  const [marginSubMode, setMarginSubMode] = useState<'maintenance' | 'balance'>('maintenance');
+  const [marginSubMode, setMarginSubMode] = useState<'maintenance' | 'balance'>('balance');
   const [kdPeriod, setKdPeriod] = useState<KdPeriod>('daily');
+  const [klineInterval, setKlineInterval] = useState<'1d' | '60m'>('1d');
+  const [intervalNotice, setIntervalNotice] = useState<string | null>(null);
+  const supports60m = Boolean(code);
+  const canLiveUpdate = resolveIsChartLiveWindow(isChartLiveWindow, twMarketCalendar);
+  const isTwIndex = Boolean(
+    code && ['IX0001', 'TSE', '^TWII', 'MKT01', 'IX0043', 'OTC', '^TWOII', 'MKT02'].includes(code.toUpperCase())
+  );
+  const mainStructKeyRef = useRef<string>('');
+  const subStructKeyRef = useRef<string>('');
 
   // 若外部指定 initialTab 變更，同步更新
   useEffect(() => {
@@ -397,6 +408,19 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       setActiveTab(initialTab);
     }
   }, [code, initialTab]);
+
+  // ETF / 指數無三大法人、資券或大戶資料時，預設自動切到 KD 技術指標分頁
+  useEffect(() => {
+    if (
+      data &&
+      data.code === code &&
+      data.institutional.length === 0 &&
+      data.margin.length === 0 &&
+      data.holders.length === 0
+    ) {
+      setActiveTab((prev) => (prev === 'chips' || prev === 'margin' || prev === 'holders' ? 'kd' : prev));
+    }
+  }, [code, data]);
 
   const latestMargin = data?.margin && data.margin.length > 0 ? data.margin[0] : null;
   const hasMarginMetrics = Boolean(
@@ -413,7 +437,11 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
   // 當 code 變更時重設縮放記憶，確保新開啟的股票以預設視角呈現
   useEffect(() => {
     zoomRangeRef.current = null;
-  }, [code]);
+    setIntervalNotice(null);
+    if (!supports60m) {
+      setKlineInterval('1d');
+    }
+  }, [code, supports60m]);
 
   // 當抽屜關閉或 code 變更時，徹底銷毀 ECharts instance 以釋放記憶體與 DOM 關聯
   useEffect(() => {
@@ -433,48 +461,102 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     }
   }, [isOpen]);
 
-  // 1. 載入資料
+  // 1. 載入資料（支援 AbortController 取消舊請求與 WS kline_backfilled 自動刷新）
   useEffect(() => {
     if (!isOpen || !code) return;
 
     let isMounted = true;
+    const controller = new AbortController();
+    zoomRangeRef.current = null;
     setLoading(true);
     setError(null);
 
+    const applyData = (res: StockChartData) => {
+      setData((prev) => {
+        if (klineInterval === '60m' && prev && prev.code === res.code) {
+          return {
+            ...res,
+            institutional: prev.institutional,
+            margin: prev.margin,
+            holders: prev.holders,
+          };
+        }
+        return res;
+      });
+    };
+
     // 首次載入顯示 Loading
-    fetchStockChart(code)
+    fetchStockChart(code, klineInterval, controller.signal)
       .then((res: StockChartData) => {
-        if (!isMounted) return;
-        setData(res);
+        if (!isMounted || controller.signal.aborted) return;
+        if (res.backfillStatus === 'error' && (!res.kline || res.kline.length === 0)) {
+          setError('K 線歷史資料暫時無法取得，請稍後重試');
+          setLoading(false);
+          return;
+        }
+        if (klineInterval === '60m' && (!res.kline || res.kline.length === 0)) {
+          setIntervalNotice('此標的暫無 60 分 K 資料，已自動退回日 K');
+          setKlineInterval('1d');
+          setLoading(false);
+          return;
+        }
+        if (klineInterval === '1d') {
+          setIntervalNotice(null);
+        }
+        applyData(res);
         setLoading(false);
       })
       .catch((err) => {
-        if (!isMounted) return;
-        setError(err.message || '無本檔股票歷史分析資料 (StockCenter)');
+        if (!isMounted || controller.signal.aborted || err?.name === 'AbortError') return;
+        if (klineInterval === '60m') {
+          setIntervalNotice('此標的暫無 60 分 K 資料，已自動退回日 K');
+          setKlineInterval('1d');
+          setLoading(false);
+          return;
+        }
+        setError(err.message || 'K 線歷史資料暫時無法取得，請稍後重試');
         setLoading(false);
       });
 
-    // 開啟狀態下每 15 秒靜默輪詢最新盤中 K 棒與指標重算數據
-    const timer = setInterval(() => {
-      fetchStockChart(code)
-        .then((res: StockChartData) => {
-          if (!isMounted) return;
-          setData(res);
-        })
-        .catch(() => {});
-    }, 15000);
-
     return () => {
       isMounted = false;
-      clearInterval(timer);
+      controller.abort();
     };
-  }, [code, isOpen]);
+  }, [code, isOpen, klineInterval, backfillTrigger]);
+
+  // 1b. 1Hz WS 即時報價合併至最新 1D / 60m K 棒與末棒全指標重算
+  const liveMergedData = useMemo<StockChartData | null>(() => {
+    if (!data) return null;
+    const effectiveVol = isTwIndex ? (volumeAmount ?? totalVolume) : totalVolume;
+    const mergedBars = mergeLiveQuoteToKlineBars(
+      data.kline || [],
+      {
+        last: currentPrice,
+        open,
+        high,
+        low,
+        totalVolume: effectiveVol,
+        isSimulated: Boolean(isSimulated) || dataStatus === 'simulated',
+      },
+      klineInterval,
+      canLiveUpdate
+    );
+    if (mergedBars === data.kline) return data;
+    return { ...data, kline: mergedBars, isAppendedToday: true };
+  }, [data, currentPrice, open, high, low, totalVolume, volumeAmount, isSimulated, dataStatus, klineInterval, canLiveUpdate, isTwIndex]);
 
   // 2. 主圖 (K線 + MA均線 + 布林通道 + 成交量 Vol + VMA)
   useEffect(() => {
-    if (!data || !mainChartRef.current || !isOpen) return;
+    if (!liveMergedData || !mainChartRef.current || !isOpen) return;
+    const data = liveMergedData;
 
-    if (mainInstanceRef.current && mainInstanceRef.current.isDisposed()) {
+    if (
+      mainInstanceRef.current &&
+      (mainInstanceRef.current.isDisposed() || mainInstanceRef.current.getDom() !== mainChartRef.current)
+    ) {
+      if (!mainInstanceRef.current.isDisposed()) {
+        mainInstanceRef.current.dispose();
+      }
       mainInstanceRef.current = null;
     }
     if (!mainInstanceRef.current) {
@@ -514,15 +596,27 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     const bollUp = kline.map((k) => k.boll_up ?? null);
     const bollMid = kline.map((k) => k.boll_mid ?? null);
     const bollDown = kline.map((k) => k.boll_down ?? null);
+    const volMa5 = getCalculatedVolumeMA(kline, 5);
 
-    // 計算預設顯示範圍：近 60 根或全部，保留使用者手動縮放視野
-    const initBars = Math.min(60, realTotal);
+    // 計算預設顯示範圍：近 30 根或全部，保留使用者手動縮放視野
+    const initBars = Math.min(DEFAULT_VISIBLE_BARS, realTotal);
     const calculatedInit = calcZoomFromVisibleBars(initBars, realTotal, BUFFER_DAYS);
     if (!zoomRangeRef.current) {
       zoomRangeRef.current = calculatedInit;
     }
     const initStart = zoomRangeRef.current.start;
     const initEnd = zoomRangeRef.current.end;
+
+    const is60m = klineInterval === '60m';
+    const is60mDayStart = (index: number, value: string) => {
+      if (!value) return false;
+      const curDay = value.split(' ')[0];
+      if (index === 0) return true;
+      const prevVal = expandedDates[index - 1];
+      if (!prevVal) return false;
+      return prevVal.split(' ')[0] !== curDay;
+    };
+    const xAxisInterval = is60m ? is60mDayStart : undefined;
 
     const option: any = {
       animation: false,
@@ -551,7 +645,11 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           let html = `<div style="font-weight:700;margin-bottom:4px;">${k.date} ${data.code} ${data.name}</div>`;
           html += `<div style="color:${colorHex};font-weight:600;">收盤: ${k.close} (${isUp ? '+' : ''}${chg.toFixed(2)}, ${chgPct.toFixed(2)}%)</div>`;
           html += `<div>開: ${k.open} | 高: ${k.high} | 低: ${k.low}</div>`;
-          html += `<div>成交量: ${Math.round(k.volume).toLocaleString()} 張</div>`;
+          const vMa5 = volMa5[idx];
+          const volUnit = isTwIndex ? '億元' : '張';
+          const volStr = isTwIndex ? Number(k.volume).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : Math.round(k.volume).toLocaleString();
+          const vMaStr = vMa5 != null ? (isTwIndex ? Number(vMa5).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : Math.round(vMa5).toLocaleString()) : '';
+          html += `<div>成交量: ${volStr} ${volUnit}${vMa5 != null ? ` <span style="color:#eab308;">| 5MA: ${vMaStr}</span>` : ''}</div>`;
           html += `<div style="color:#eab308;margin-top:2px;">MA5: ${k.ma5 || '-'} | MA10: ${k.ma10 || '-'} | MA20: ${k.ma20 || '-'}</div>`;
           if (k.boll_up) {
             html += `<div style="color:#60a5fa;">BOLL上: ${k.boll_up} | 中: ${k.boll_mid} | 下: ${k.boll_down}</div>`;
@@ -574,7 +672,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           boundaryGap: false,
           axisLine: { lineStyle: { color: dateBaseLine } },
           axisLabel: { show: false },
-          splitLine: { show: true, lineStyle: { color: gridSplitLine } },
+          splitLine: { show: true, interval: xAxisInterval, lineStyle: { color: gridSplitLine } },
         },
         {
           type: 'category',
@@ -582,8 +680,8 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           gridIndex: 1,
           boundaryGap: false,
           axisLine: { lineStyle: { color: dateBaseLine } },
-          axisLabel: { color: textColor, fontSize: 11 },
-          splitLine: { show: true, lineStyle: { color: gridSplitLine } },
+          axisLabel: { color: textColor, fontSize: 11, interval: xAxisInterval, hideOverlap: is60m, formatter: formatChartAxisDate },
+          splitLine: { show: true, interval: xAxisInterval, lineStyle: { color: gridSplitLine } },
         },
       ],
       yAxis: [
@@ -710,10 +808,24 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           barMaxWidth: 45,
           data: volumes,
         },
+        {
+          name: '成交量5MA',
+          type: 'line',
+          xAxisIndex: 1,
+          yAxisIndex: 1,
+          data: volMa5,
+          smooth: true,
+          showSymbol: false,
+          lineStyle: { width: 1.3, color: '#eab308' },
+          z: 4,
+        },
       ],
     };
 
-    chart.setOption(option, true);
+    const structKey = `${data.code}|${klineInterval}|${theme}|${kline.length}`;
+    const shouldReplace = mainStructKeyRef.current !== structKey;
+    mainStructKeyRef.current = structKey;
+    chart.setOption(option, shouldReplace);
 
     const dom = mainChartRef.current;
 
@@ -764,13 +876,20 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       chart.off('datazoom', handleDataZoom);
       window.removeEventListener('resize', handleResize);
     };
-  }, [data, theme, isOpen]);
+  }, [liveMergedData, theme, isOpen]);
 
   // 3. 次圖（Tab 切換：三大法人籌碼 / 融資融券主力 / 大戶持股比例）
   useEffect(() => {
-    if (!data || !subChartRef.current || !isOpen) return;
+    if (!liveMergedData || !subChartRef.current || !isOpen) return;
+    const data = liveMergedData;
 
-    if (subInstanceRef.current && subInstanceRef.current.isDisposed()) {
+    if (
+      subInstanceRef.current &&
+      (subInstanceRef.current.isDisposed() || subInstanceRef.current.getDom() !== subChartRef.current)
+    ) {
+      if (!subInstanceRef.current.isDisposed()) {
+        subInstanceRef.current.dispose();
+      }
       subInstanceRef.current = null;
     }
     if (!subInstanceRef.current) {
@@ -784,13 +903,89 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
 
     let subOption: echarts.EChartsOption = {};
 
+    const kline = data.kline;
+    const klineDates = kline.map((k) => k.date);
+    const totalDates = [...klineDates, ...Array(BUFFER_DAYS).fill('')];
+    const defaultZoom = calcZoomFromVisibleBars(Math.min(DEFAULT_VISIBLE_BARS, kline.length), kline.length, BUFFER_DAYS);
+    const curStart = zoomRangeRef.current?.start ?? defaultZoom.start;
+    const curEnd = zoomRangeRef.current?.end ?? defaultZoom.end;
+
+    // 將 YYYY-MM-DD 資料對齊至 K 線日期軸 (同時相容 YYYY-MM-DD 跨年精確比對與舊格式 MM/DD 回滾)
+    const alignSeriesByDate = <T extends { date: string }>(items: T[]): (T | null)[] => {
+      const byIso = new Map<string, T>();
+      const byMd = new Map<string, T>();
+      for (const it of items) {
+        if (it.date.length >= 10 && it.date[4] === '-') {
+          byIso.set(it.date.slice(0, 10), it);
+        }
+        const md = it.date.length >= 10 && it.date[4] === '-' ? it.date.slice(5, 10).replace('-', '/') : it.date.slice(0, 5);
+        byMd.set(md, it);
+      }
+      const keyOf = (d: string) =>
+        d.length >= 10 && d[4] === '-' ? d.slice(0, 10) : formatChartAxisDate(d).slice(0, 5);
+      const lastIdxByKey = new Map<string, number>();
+      klineDates.forEach((d, idx) => {
+        lastIdxByKey.set(keyOf(d), idx);
+      });
+      const aligned: (T | null)[] = Array(totalDates.length).fill(null);
+      klineDates.forEach((d, idx) => {
+        const k = keyOf(d);
+        if (lastIdxByKey.get(k) === idx) {
+          const mdFallback = formatChartAxisDate(d).slice(0, 5);
+          aligned[idx] = byIso.get(k) ?? byMd.get(mdFallback) ?? null;
+        }
+      });
+      return aligned;
+    };
+
+    const sharedSubDataZoom = [
+      {
+        type: 'inside' as const,
+        xAxisIndex: 0,
+        start: curStart,
+        end: curEnd,
+        minSpan: 1,
+        zoomOnMouseWheel: true,
+        moveOnMouseMove: true,
+      },
+    ];
+
+    // 60分K模式下，三大法人/資券主力/大戶散戶維持獨立的日線(週線)日期軸，不隨60分K小時刻度變動
+    const prepareDailySubSeries = <T extends { date: string }>(items: T[]) => {
+      if (klineInterval !== '60m') {
+        return {
+          dates: totalDates,
+          aligned: alignSeriesByDate(items),
+          dataZoom: sharedSubDataZoom,
+        };
+      }
+      const sorted = [...items].sort((a, b) => a.date.localeCompare(b.date));
+      const dates = sorted.map((it) => (it.date.length >= 10 ? it.date.slice(5).replace('-', '/') : it.date));
+      const len = sorted.length;
+      const start = len > 30 ? ((len - 30) / Math.max(1, len - 1)) * 100 : 0;
+      return {
+        dates,
+        aligned: sorted as (T | null)[],
+        dataZoom: [
+          {
+            type: 'inside' as const,
+            xAxisIndex: 0,
+            start,
+            end: 100,
+            minSpan: 1,
+            zoomOnMouseWheel: true,
+            moveOnMouseMove: true,
+          },
+        ],
+      };
+    };
+
     if (activeTab === 'chips') {
       // 籌碼：三大法人買賣超 (外資/投信/自營商)
-      const flow = [...data.institutional].reverse();
-      const dates = flow.map((i) => i.date.slice(5));
-      const foreign = flow.map((i) => i.foreign);
-      const trust = flow.map((i) => i.trust);
-      const dealer = flow.map((i) => i.dealer);
+      const { dates: subDates, aligned, dataZoom: subZoom } = prepareDailySubSeries(data.institutional);
+      const foreign = aligned.map((i) => (i ? i.foreign : null));
+      const trust = aligned.map((i) => (i ? i.trust : null));
+      const dealer = aligned.map((i) => (i ? i.dealer : null));
 
       subOption = {
         animation: false,
@@ -803,27 +998,22 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           textStyle: { color: textColor, fontSize: 11 },
           top: 0,
         },
-        grid: { left: '45px', right: '20px', top: '28px', bottom: '20px' },
+        grid: { left: '45px', right: '78px', top: '28px', bottom: '20px' },
+        dataZoom: subZoom,
         xAxis: {
           type: 'category',
-          data: dates,
+          data: subDates,
           boundaryGap: true,
           axisLine: { lineStyle: { color: gridBorder } },
-          axisLabel: { color: textColor, fontSize: 11 },
+          axisLabel: { color: textColor, fontSize: 11, formatter: formatChartAxisDate },
           axisTick: {
             show: true,
-            interval: 0,
-            alignWithLabel: false, // 刻度線位於每天交界處
+            alignWithLabel: true,
             lineStyle: { color: isDark ? 'rgba(148, 163, 184, 0.25)' : 'rgba(148, 163, 184, 0.4)' },
           },
           splitLine: {
             show: true,
-            interval: 0, // 強制每一天都繪製分隔虛線，不受 axisLabel 隔天抽樣影響
-            lineStyle: {
-              color: isDark ? 'rgba(148, 163, 184, 0.25)' : 'rgba(148, 163, 184, 0.4)',
-              type: 'dashed',
-              width: 1,
-            },
+            lineStyle: { color: isDark ? 'rgba(148, 163, 184, 0.15)' : '#e2e8f0' },
           },
         },
         yAxis: {
@@ -857,20 +1047,19 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       };
     } else if (activeTab === 'margin') {
       // 主力：融資融券與信用維持率/使用率
-      const flow = [...data.margin].reverse();
-      const dates = flow.map((m) => m.date.slice(5));
-      const marginChange = flow.map((m) => m.margin_change);
-      const marginBalance = flow.map((m) => m.margin_balance);
-      const marginMaint = flow.map((m) => m.margin_maintenance ?? null);
-      const marginUtil = flow.map((m) => m.margin_utilization ?? null);
+      const { dates: subDates, aligned, dataZoom: subZoom } = prepareDailySubSeries(data.margin);
+      const marginChange = aligned.map((m) => (m ? m.margin_change : null));
+      const marginBalance = aligned.map((m) => (m ? m.margin_balance : null));
+      const marginMaint = aligned.map((m) => (m ? (m.margin_maintenance ?? null) : null));
+      const marginUtil = aligned.map((m) => (m ? (m.margin_utilization ?? null) : null));
 
-      const hasMaintData = flow.some((m) => m.margin_maintenance != null);
+      const hasMaintData = aligned.some((m) => m && m.margin_maintenance != null);
 
       // 共用 Tooltip 格式化工具：完整顯示維持率、使用率、餘額與增減
       const tooltipFormatter = (params: any) => {
         if (!Array.isArray(params) || params.length === 0) return '';
         const idx = params[0].dataIndex;
-        const m = flow[idx];
+        const m = aligned[idx];
         if (!m) return '';
         const maintStr = m.margin_maintenance != null ? `${m.margin_maintenance.toFixed(1)}%` : '--';
         const utilStr = m.margin_utilization != null ? `${m.margin_utilization.toFixed(2)}%` : '--';
@@ -926,12 +1115,13 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
             textStyle: { color: textColor, fontSize: 11 },
             top: 0,
           },
-          grid: { left: '44px', right: '44px', top: '22px', bottom: '18px', containLabel: true },
+          grid: { left: '45px', right: '78px', top: '22px', bottom: '18px' },
+          dataZoom: subZoom,
           xAxis: {
             type: 'category',
-            data: dates,
+            data: subDates,
             axisLine: { lineStyle: { color: gridBorder } },
-            axisLabel: { color: textColor, fontSize: 11 },
+            axisLabel: { color: textColor, fontSize: 11, formatter: formatChartAxisDate },
           },
           yAxis: [
             {
@@ -1018,12 +1208,13 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
             textStyle: { color: textColor, fontSize: 11 },
             top: 0,
           },
-          grid: { left: '44px', right: '44px', top: '22px', bottom: '18px', containLabel: true },
+          grid: { left: '45px', right: '78px', top: '22px', bottom: '18px' },
+          dataZoom: subZoom,
           xAxis: {
             type: 'category',
-            data: dates,
+            data: subDates,
             axisLine: { lineStyle: { color: gridBorder } },
-            axisLabel: { color: textColor, fontSize: 11 },
+            axisLabel: { color: textColor, fontSize: 11, formatter: formatChartAxisDate },
           },
           yAxis: [
             {
@@ -1061,12 +1252,11 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
         };
       }
     } else if (activeTab === 'holders') {
-      // 大戶：集保週報 400張 / 1000張大戶比例 (依日期由舊到新排序，確保左舊右新)
-      const flow = [...data.holders].sort((a, b) => a.date.localeCompare(b.date));
-      const dates = flow.map((h) => h.date.slice(5));
-      const over400 = flow.map((h) => h.over400_pct);
-      const over1000 = flow.map((h) => h.over1000_pct);
-      const retail = flow.map((h) => h.retail_pct);
+      // 大戶：集保週報 400張 / 1000張大戶比例
+      const { dates: subDates, aligned, dataZoom: subZoom } = prepareDailySubSeries(data.holders);
+      const over400 = aligned.map((h) => (h ? h.over400_pct : null));
+      const over1000 = aligned.map((h) => (h ? h.over1000_pct : null));
+      const retail = aligned.map((h) => (h ? h.retail_pct : null));
 
       subOption = {
         animation: false,
@@ -1076,12 +1266,13 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           textStyle: { color: textColor, fontSize: 11 },
           top: 0,
         },
-        grid: { left: '45px', right: '20px', top: '28px', bottom: '20px' },
+        grid: { left: '45px', right: '78px', top: '28px', bottom: '20px' },
+        dataZoom: subZoom,
         xAxis: {
           type: 'category',
-          data: dates,
+          data: subDates,
           axisLine: { lineStyle: { color: gridBorder } },
-          axisLabel: { color: textColor, fontSize: 11 },
+          axisLabel: { color: textColor, fontSize: 11, formatter: formatChartAxisDate },
         },
         yAxis: {
           type: 'value',
@@ -1094,38 +1285,45 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
             name: '400張以上大戶',
             type: 'line',
             data: over400,
+            connectNulls: true,
+            symbolSize: 5,
             lineStyle: { color: '#ef4444', width: 2 },
           },
           {
             name: '1000張以上大戶',
             type: 'line',
             data: over1000,
+            connectNulls: true,
+            symbolSize: 5,
             lineStyle: { color: '#ec4899', width: 2 },
           },
           {
             name: '散戶(<400張)',
             type: 'line',
             data: retail,
+            connectNulls: true,
+            symbolSize: 5,
             lineStyle: { color: '#10b981', width: 2 },
           },
         ],
       };
     } else if (activeTab === 'kd') {
-      // 技術指標：KD 指標 (支援日KD / 週KD 切換，與上方主圖日期 100% 相同並同步縮放)
+      // 技術指標：KD 指標 (日K 支援日KD/週KD切換，60分K 則顯示 60分KD；與上方主圖時間軸 100% 同步縮放)
       const kline = (data.kline || []).filter(
         (k) => k.volume > 0 || k.open !== k.close || k.high !== k.low
       );
       const expandedDates = kline.map((k) => k.date).concat(new Array(BUFFER_DAYS).fill(''));
-      const { kVals, dVals } = getCalculatedKD(kline, kdPeriod);
-      const kdLabelPrefix = kdPeriod === 'weekly' ? '週' : '日';
+      const effectiveKdPeriod: KdPeriod = klineInterval === '60m' ? 'daily' : kdPeriod;
+      const { kVals, dVals } = getCalculatedKD(kline, effectiveKdPeriod);
+      const kdLabelPrefix = klineInterval === '60m' ? '60分' : kdPeriod === 'weekly' ? '週' : '日';
       const kSeriesName = `${kdLabelPrefix}K(9)`;
       const dSeriesName = `${kdLabelPrefix}D(9)`;
       // 超買 (>80) 與超賣 (<20) 填色輔助數據
       const kOver80 = kVals.map((v) => (v != null ? (v > 80 ? v : 80) : null));
       const kUnder20 = kVals.map((v) => (v != null ? (v < 20 ? v : 20) : null));
 
-      // 取得主圖目前的 dataZoom 狀態（若尚未縮放過則與主圖預設近 60 根範圍同步）
-      const defaultZoom = calcZoomFromVisibleBars(Math.min(60, kline.length), kline.length, BUFFER_DAYS);
+      // 取得主圖目前的 dataZoom 狀態（若尚未縮放過則與主圖預設近 30 根範圍同步）
+      const defaultZoom = calcZoomFromVisibleBars(Math.min(DEFAULT_VISIBLE_BARS, kline.length), kline.length, BUFFER_DAYS);
       const curStart = zoomRangeRef.current?.start ?? defaultZoom.start;
       const curEnd = zoomRangeRef.current?.end ?? defaultZoom.end;
 
@@ -1168,8 +1366,32 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           data: expandedDates,
           boundaryGap: false,
           axisLine: { lineStyle: { color: gridBorder } },
-          axisLabel: { color: textColor, fontSize: 11 },
-          splitLine: { show: true, lineStyle: { color: isDark ? '#1e293b' : '#f1f5f9' } },
+          axisLabel: {
+            color: textColor,
+            fontSize: 11,
+            interval: klineInterval === '60m'
+              ? (index: number, value: string) => {
+                  if (!value) return false;
+                  if (index === 0) return true;
+                  const prevVal = expandedDates[index - 1];
+                  return Boolean(prevVal && prevVal.split(' ')[0] !== value.split(' ')[0]);
+                }
+              : undefined,
+            hideOverlap: klineInterval === '60m',
+            formatter: formatChartAxisDate,
+          },
+          splitLine: {
+            show: true,
+            interval: klineInterval === '60m'
+              ? (index: number, value: string) => {
+                  if (!value) return false;
+                  if (index === 0) return true;
+                  const prevVal = expandedDates[index - 1];
+                  return Boolean(prevVal && prevVal.split(' ')[0] !== value.split(' ')[0]);
+                }
+              : undefined,
+            lineStyle: { color: isDark ? '#1e293b' : '#f1f5f9' },
+          },
         },
         yAxis: {
           type: 'value',
@@ -1264,8 +1486,8 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       const rsi6Over80 = rsi6Vals.map((v) => (v != null ? (v > 80 ? v : 80) : null));
       const rsi6Under20 = rsi6Vals.map((v) => (v != null ? (v < 20 ? v : 20) : null));
 
-      // 取得主圖目前的 dataZoom 狀態（若尚未縮放過則與主圖預設近 60 根範圍同步）
-      const defaultZoom = calcZoomFromVisibleBars(Math.min(60, kline.length), kline.length, BUFFER_DAYS);
+      // 取得主圖目前的 dataZoom 狀態（若尚未縮放過則與主圖預設近 30 根範圍同步）
+      const defaultZoom = calcZoomFromVisibleBars(Math.min(DEFAULT_VISIBLE_BARS, kline.length), kline.length, BUFFER_DAYS);
       const curStart = zoomRangeRef.current?.start ?? defaultZoom.start;
       const curEnd = zoomRangeRef.current?.end ?? defaultZoom.end;
 
@@ -1283,8 +1505,10 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
             if (idx >= kline.length) return '';
             const kItem = kline[idx];
             if (!kItem) return '';
-            const r6Str = kItem.rsi6 != null ? kItem.rsi6.toFixed(1) : '-';
-            const r12Str = kItem.rsi12 != null ? kItem.rsi12.toFixed(1) : '-';
+            const r6Val = rsi6Vals[idx];
+            const r12Val = rsi12Vals[idx];
+            const r6Str = r6Val != null ? r6Val.toFixed(1) : '-';
+            const r12Str = r12Val != null ? r12Val.toFixed(1) : '-';
             return `<div style="font-weight:700;margin-bottom:3px;">${kItem.date} RSI指標</div>` +
               `<div><span style="color:#0ea5e9;font-weight:700;">◆ RSI(6):</span> ${r6Str}</div>` +
               `<div><span style="color:#f97316;font-weight:700;">◆ RSI(12):</span> ${r12Str}</div>`;
@@ -1306,8 +1530,32 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           data: expandedDates,
           boundaryGap: false,
           axisLine: { lineStyle: { color: gridBorder } },
-          axisLabel: { color: textColor, fontSize: 11 },
-          splitLine: { show: true, lineStyle: { color: isDark ? '#1e293b' : '#f1f5f9' } },
+          axisLabel: {
+            color: textColor,
+            fontSize: 11,
+            interval: klineInterval === '60m'
+              ? (index: number, value: string) => {
+                  if (!value) return false;
+                  if (index === 0) return true;
+                  const prevVal = expandedDates[index - 1];
+                  return Boolean(prevVal && prevVal.split(' ')[0] !== value.split(' ')[0]);
+                }
+              : undefined,
+            hideOverlap: klineInterval === '60m',
+            formatter: formatChartAxisDate,
+          },
+          splitLine: {
+            show: true,
+            interval: klineInterval === '60m'
+              ? (index: number, value: string) => {
+                  if (!value) return false;
+                  if (index === 0) return true;
+                  const prevVal = expandedDates[index - 1];
+                  return Boolean(prevVal && prevVal.split(' ')[0] !== value.split(' ')[0]);
+                }
+              : undefined,
+            lineStyle: { color: isDark ? '#1e293b' : '#f1f5f9' },
+          },
         },
         yAxis: {
           type: 'value',
@@ -1392,113 +1640,6 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           },
         ],
       };
-    } else if (activeTab === 'macd') {
-      // 技術指標：MACD (12, 26, 9) 指標 (DIF 藍、DEM/MACD 橘、OSC 柱狀)
-      const kline = (data.kline || []).filter(
-        (k) => k.volume > 0 || k.open !== k.close || k.high !== k.low
-      );
-      const expandedDates = kline.map((k) => k.date).concat(new Array(BUFFER_DAYS).fill(''));
-      const { difVals, demVals, oscVals } = getCalculatedMACD(kline);
-
-      const defaultZoom = calcZoomFromVisibleBars(Math.min(60, kline.length), kline.length, BUFFER_DAYS);
-      const curStart = zoomRangeRef.current?.start ?? defaultZoom.start;
-      const curEnd = zoomRangeRef.current?.end ?? defaultZoom.end;
-
-      subOption = {
-        animation: false,
-        tooltip: {
-          trigger: 'axis',
-          axisPointer: { type: 'cross' },
-          backgroundColor: isDark ? 'rgba(15, 23, 42, 0.95)' : 'rgba(255, 255, 255, 0.95)',
-          borderColor: isDark ? '#334155' : '#cbd5e1',
-          textStyle: { color: isDark ? '#f8fafc' : '#0f172a', fontSize: 12 },
-          formatter: (params: any) => {
-            if (!Array.isArray(params) || params.length === 0) return '';
-            const idx = params[0].dataIndex;
-            if (idx >= kline.length) return '';
-            const kItem = kline[idx];
-            if (!kItem) return '';
-            const dif = difVals[idx];
-            const dem = demVals[idx];
-            const osc = oscVals[idx];
-            const difStr = dif != null ? dif.toFixed(2) : '-';
-            const demStr = dem != null ? dem.toFixed(2) : '-';
-            const oscStr = osc != null ? (osc >= 0 ? `+${osc.toFixed(2)}` : osc.toFixed(2)) : '-';
-            const oscColor = (osc ?? 0) >= 0 ? '#ef4444' : '#10b981';
-            return `<div style="font-weight:700;margin-bottom:3px;">${kItem.date} MACD(12, 26, 9)</div>` +
-              `<div><span style="color:#2962FF;font-weight:700;">◆ DIF (快線):</span> ${difStr}</div>` +
-              `<div><span style="color:#FF6D00;font-weight:700;">◆ MACD (慢線):</span> ${demStr}</div>` +
-              `<div><span style="color:${oscColor};font-weight:700;">◆ OSC (柱狀):</span> <span style="color:${oscColor};font-weight:700;">${oscStr}</span></div>`;
-          },
-        },
-        legend: {
-          data: ['DIF (快線)', 'MACD (慢線)', 'OSC (柱狀)'],
-          textStyle: { color: textColor, fontSize: 11 },
-          top: 0,
-        },
-        grid: { left: '45px', right: '78px', top: '26px', bottom: '22px' },
-        xAxis: {
-          type: 'category',
-          data: expandedDates,
-          boundaryGap: false,
-          axisLine: { lineStyle: { color: gridBorder } },
-          axisLabel: { color: textColor, fontSize: 11 },
-          splitLine: { show: true, lineStyle: { color: isDark ? '#1e293b' : '#f1f5f9' } },
-        },
-        yAxis: {
-          type: 'value',
-          position: 'right',
-          splitNumber: 3,
-          axisLabel: { color: textColor, fontSize: 10 },
-          splitLine: { lineStyle: { color: isDark ? '#1e293b' : '#f1f5f9' } },
-        },
-        dataZoom: [
-          {
-            type: 'inside',
-            start: curStart,
-            end: curEnd,
-            zoomOnMouseWheel: true,
-            moveOnMouseMove: true,
-            moveOnMouseWheel: false,
-            minSpan: ((MIN_VISIBLE_BARS) / (kline.length + BUFFER_DAYS)) * 100,
-            maxSpan: 100,
-          },
-        ],
-        series: [
-          {
-            name: 'OSC (柱狀)',
-            type: 'bar',
-            data: oscVals.map((v) => (v != null ? {
-              value: v,
-              itemStyle: { color: v >= 0 ? '#ef4444' : '#10b981' },
-            } : null)),
-            barMaxWidth: 6,
-            markLine: {
-              symbol: 'none',
-              silent: true,
-              data: [
-                { yAxis: 0, lineStyle: { color: isDark ? '#475569' : '#cbd5e1', type: 'dashed', width: 0.8 }, label: { formatter: '0軸', position: 'insideStartTop', fontSize: 9, color: textColor } },
-              ],
-            },
-          },
-          {
-            name: 'DIF (快線)',
-            type: 'line',
-            data: difVals,
-            smooth: true,
-            showSymbol: false,
-            lineStyle: { color: '#2962FF', width: 1.8 },
-          },
-          {
-            name: 'MACD (慢線)',
-            type: 'line',
-            data: demVals,
-            smooth: true,
-            showSymbol: false,
-            lineStyle: { color: '#FF6D00', width: 1.8 },
-          },
-        ],
-      };
     } else if (activeTab === 'dmi') {
       // 技術指標：DMI (14) 趨向指標 (+DI 藍、-DI 橘、ADX 紫)
       const kline = (data.kline || []).filter(
@@ -1507,7 +1648,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       const expandedDates = kline.map((k) => k.date).concat(new Array(BUFFER_DAYS).fill(''));
       const { pdiVals, ndiVals, adxVals } = getCalculatedDMI(kline);
 
-      const defaultZoom = calcZoomFromVisibleBars(Math.min(60, kline.length), kline.length, BUFFER_DAYS);
+      const defaultZoom = calcZoomFromVisibleBars(Math.min(DEFAULT_VISIBLE_BARS, kline.length), kline.length, BUFFER_DAYS);
       const curStart = zoomRangeRef.current?.start ?? defaultZoom.start;
       const curEnd = zoomRangeRef.current?.end ?? defaultZoom.end;
 
@@ -1548,8 +1689,32 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
           data: expandedDates,
           boundaryGap: false,
           axisLine: { lineStyle: { color: gridBorder } },
-          axisLabel: { color: textColor, fontSize: 11 },
-          splitLine: { show: true, lineStyle: { color: isDark ? '#1e293b' : '#f1f5f9' } },
+          axisLabel: {
+            color: textColor,
+            fontSize: 11,
+            interval: klineInterval === '60m'
+              ? (index: number, value: string) => {
+                  if (!value) return false;
+                  if (index === 0) return true;
+                  const prevVal = expandedDates[index - 1];
+                  return Boolean(prevVal && prevVal.split(' ')[0] !== value.split(' ')[0]);
+                }
+              : undefined,
+            hideOverlap: klineInterval === '60m',
+            formatter: formatChartAxisDate,
+          },
+          splitLine: {
+            show: true,
+            interval: klineInterval === '60m'
+              ? (index: number, value: string) => {
+                  if (!value) return false;
+                  if (index === 0) return true;
+                  const prevVal = expandedDates[index - 1];
+                  return Boolean(prevVal && prevVal.split(' ')[0] !== value.split(' ')[0]);
+                }
+              : undefined,
+            lineStyle: { color: isDark ? '#1e293b' : '#f1f5f9' },
+          },
         },
         yAxis: {
           type: 'value',
@@ -1609,7 +1774,10 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       };
     }
 
-    chart.setOption(subOption, true);
+    const subStructKey = `${data.code}|${activeTab}|${klineInterval}|${theme}|${marginSubMode}|${kdPeriod}|${kline.length}`;
+    const shouldReplaceSub = subStructKeyRef.current !== subStructKey;
+    subStructKeyRef.current = subStructKey;
+    chart.setOption(subOption, shouldReplaceSub);
 
     // 確保次圖容器在 DOM 變化或分頁切換後即時重新計算畫布尺寸，絕不超出容器或截斷
     requestAnimationFrame(() => {
@@ -1618,10 +1786,12 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       }
     });
 
-    // 若次圖為技術指標 (KD, MACD, RSI, DMI)，監聽次圖縮放平移並同步回主圖
-    const isTechIndicator = ['kd', 'macd', 'rsi', 'dmi'].includes(activeTab);
+    // 監聽次圖縮放平移並同步回主圖 (僅在日K全部副圖或60分K技術指標時同步)
+    const isAlignedSubChart =
+      ['kd', 'rsi', 'dmi'].includes(activeTab) ||
+      (klineInterval === '1d' && ['chips', 'margin', 'holders'].includes(activeTab));
     const handleSubDataZoom = (e?: any) => {
-      if (!isTechIndicator) return;
+      if (!isAlignedSubChart) return;
       let start: number | undefined;
       let end: number | undefined;
       if (e?.batch && e.batch.length > 0) {
@@ -1654,7 +1824,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       window.removeEventListener('resize', handleResize);
       resizeObserver.disconnect();
     };
-  }, [data, activeTab, theme, isOpen, marginSubMode, kdPeriod]);
+  }, [liveMergedData, activeTab, theme, isOpen, marginSubMode, kdPeriod, klineInterval]);
 
   // ESC 鍵支援關閉走勢圖/分頁
   useEffect(() => {
@@ -1668,7 +1838,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
-  // 僅在技術指標模式（KD, MACD, RSI, DMI 次圖與主圖時間軸與數據長度一致）時同步十字游標與 dataZoom
+  // 僅在技術指標模式（KD, RSI, DMI 次圖與主圖時間軸與數據長度一致）時同步十字游標與 dataZoom
   // 其餘 Tab（三大法人籌碼、融資融券、大戶持股比例）日期尺度不同且無 dataZoom，必須斷開連線以防事件衝突
   useEffect(() => {
     const SYNC_GROUP = 'stock_chart_sync_group';
@@ -1677,8 +1847,10 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
 
     if (!mainChart || mainChart.isDisposed()) return;
 
-    const isTechIndicatorTab = ['kd', 'macd', 'rsi', 'dmi'].includes(activeTab);
-    if (subChart && !subChart.isDisposed() && isTechIndicatorTab) {
+    const isAlignedTab =
+      ['kd', 'rsi', 'dmi'].includes(activeTab) ||
+      (klineInterval === '1d' && ['chips', 'margin', 'holders'].includes(activeTab));
+    if (subChart && !subChart.isDisposed() && isAlignedTab) {
       mainChart.group = SYNC_GROUP;
       subChart.group = SYNC_GROUP;
       echarts.connect(SYNC_GROUP);
@@ -1693,7 +1865,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     return () => {
       echarts.disconnect(SYNC_GROUP);
     };
-  }, [data, activeTab]);
+  }, [code, activeTab, klineInterval, isOpen]);
 
   if (!isOpen) return null;
 
@@ -1763,6 +1935,26 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
             )}
           </div>
           <div className="chart-drawer-actions">
+            <div className="margin-submode-toggles" style={{ flexShrink: 0 }}>
+              <button
+                type="button"
+                className={`margin-submode-btn ${klineInterval === '1d' ? 'active' : ''}`}
+                onClick={() => setKlineInterval('1d')}
+                title="切換為日 K 線"
+              >
+                日K
+              </button>
+              {supports60m && (
+                <button
+                  type="button"
+                  className={`margin-submode-btn ${klineInterval === '60m' ? 'active' : ''}`}
+                  onClick={() => setKlineInterval('60m')}
+                  title="切換為 60 分 K 線"
+                >
+                  60分K
+                </button>
+              )}
+            </div>
             {!isStandalone && (
               <button
                 type="button"
@@ -1825,6 +2017,32 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
 
           {!loading && !error && data && (
             <>
+              {intervalNotice && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '8px',
+                    padding: '6px 12px',
+                    marginBottom: '6px',
+                    borderRadius: '6px',
+                    fontSize: '12px',
+                    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                    border: '1px solid rgba(245, 158, 11, 0.4)',
+                    color: '#f59e0b',
+                  }}
+                >
+                  <span>⚠️ {intervalNotice}</span>
+                  <button
+                    type="button"
+                    onClick={() => setIntervalNotice(null)}
+                    style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', fontSize: '13px' }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              )}
               {/* 1. 主圖：K線與成交量 */}
               <div className="chart-container-main" ref={mainChartRef} />
 
@@ -1859,13 +2077,6 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
                   📈 KD
                 </button>
                 <button
-                  className={`sub-tab-btn ${activeTab === 'macd' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('macd')}
-                  title="MACD 指標 (DIF 快線、MACD 慢線與 OSC 柱狀圖)"
-                >
-                  📊 MACD
-                </button>
-                <button
                   className={`sub-tab-btn ${activeTab === 'rsi' ? 'active' : ''}`}
                   onClick={() => setActiveTab('rsi')}
                   title="相對強弱指標 RSI (含 >80 超買塗紅、<20 超賣塗綠)"
@@ -1879,7 +2090,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
                 >
                   🧭 DMI
                 </button>
-                {activeTab === 'kd' && (
+                {activeTab === 'kd' && klineInterval === '1d' && (
                   <div className="margin-submode-toggles" style={{ marginLeft: 'auto', flexShrink: 0 }}>
                     <button
                       type="button"

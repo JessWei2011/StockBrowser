@@ -17,6 +17,7 @@ export interface BootstrapCacheData {
   timestamp: number;
   dateStr: string;
   groups: WatchlistGroup[];
+  pausedCodes?: string[];
   quotes: Record<string, QuoteState>;
   positions?: StockPosition[];
   wealthSummary?: any;
@@ -60,6 +61,21 @@ export function loadBootstrapCache(): BootstrapCacheData | null {
         };
       }
       parsed.quotes = resetQuotes;
+      if (parsed.marketIndices) {
+        const resetIdx: Record<string, MarketIndexState> = {};
+        for (const [k, idx] of Object.entries(parsed.marketIndices)) {
+          resetIdx[k] = {
+            ...idx,
+            open: null,
+            high: null,
+            low: null,
+            volumeText: null,
+            volumeAmount: null,
+            points: [],
+          };
+        }
+        parsed.marketIndices = resetIdx;
+      }
     }
     return parsed;
   } catch (e) {
@@ -75,6 +91,7 @@ export function saveBootstrapCache(data: BootstrapResponse): void {
       timestamp: Date.now(),
       dateStr: getTodayDateStr(),
       groups: data.groups,
+      pausedCodes: data.pausedCodes,
       quotes: data.quotes,
       positions: data.positions,
       wealthSummary: data.wealthSummary,

@@ -179,8 +179,8 @@ class InstitutionalFlowItem(BaseModel):
 
 class MarginFlowItem(BaseModel):
     date: str
-    margin_balance: int
-    margin_change: int
+    margin_balance: float
+    margin_change: float
     short_balance: int
     short_change: int
     margin_utilization: Optional[float] = None
@@ -207,6 +207,9 @@ class StockAnalysisChartData(BaseModel):
     margin: list[MarginFlowItem]
     holders: list[HolderFlowItem]
     isAppendedToday: bool = False
+    source: Optional[str] = None
+    backfillStatus: Optional[str] = None
+    barCount: Optional[int] = None
 
 _reports_dir_index: dict[str, str] = {}
 _reports_dir_indexed_at: float = 0.0
@@ -500,16 +503,488 @@ def backfill_missing_kline_bars(code: str, kline_bars: list[KlineBar]) -> list[K
 
     return kline_bars
 
+def _append_live_quote_to_kline(
+    code: str,
+    kline_bars: list[KlineBar],
+    live_quote: dict,
+    is_index: bool = False,
+) -> bool:
+    """將盤中即時報價更新或追加至 K 線末端並重算指標，回傳是否成功更新。"""
+    if not live_quote or not kline_bars:
+        return False
+
+    now = datetime.now()
+    today_date = date.today()
+    is_weekday = now.weekday() < 5
+    now_hour = now.hour
+
+    cur_open = float(live_quote.get("open") or live_quote.get("last") or 0.0)
+    cur_close = float(live_quote.get("last") or live_quote.get("price") or 0.0)
+    cur_high = float(live_quote.get("high") or cur_close)
+    cur_low = float(live_quote.get("low") or cur_close)
+    cur_vol = float(live_quote.get("totalVolume") or live_quote.get("volume") or 0.0)
+
+    if is_index and cur_vol <= 0 and code in ("IX0001", "TSE", "^TWII", "MKT01", "IX0043", "OTC", "^TWOII", "MKT02"):
+        try:
+            from backend.app.services.shioaji_adapter import shioaji_adapter
+            target_key = "TSE" if code in ("IX0001", "TSE", "^TWII", "MKT01") else "OTC"
+            m_info = shioaji_adapter.market_indices.get(target_key)
+            if m_info and m_info.get("volumeAmount"):
+                cur_vol = float(m_info["volumeAmount"])
+        except Exception:
+            pass
+
+    today_label = today_date.strftime("%Y-%m-%d") if is_index else today_date.strftime("%m/%d")
+    last_date_str = kline_bars[-1].date
+
+    should_update = (cur_open > 0 and cur_close > 0)
+    if not is_index:
+        should_update = should_update and is_weekday and now_hour >= 9 and cur_vol > 0
+
+    if not should_update:
+        return False
+
+    if last_date_str == today_label:
+        last_bar = kline_bars[-1]
+        if not last_bar.open or last_bar.open <= 0:
+            last_bar.open = cur_open
+        last_bar.high = max(last_bar.high, cur_high)
+        last_bar.low = min(last_bar.low, cur_low)
+        last_bar.close = cur_close
+        if cur_vol > 0:
+            last_bar.volume = cur_vol
+        recalculate_indicators(kline_bars)
+        return True
+    if (is_index and today_label > last_date_str) or (not is_index and today_label != last_date_str and is_weekday):
+        today_bar = KlineBar(
+            date=today_label,
+            open=cur_open,
+            high=cur_high,
+            low=cur_low,
+            close=cur_close,
+            volume=cur_vol,
+        )
+        kline_bars.append(today_bar)
+        recalculate_indicators(kline_bars)
+        return True
+    return False
+
+
+_etf_daily_cache: dict[str, tuple[float, StockAnalysisChartData]] = {}
+_inst_market_cache: dict[str, tuple[float, dict[str, InstitutionalFlowItem]]] = {}
+_inst_market_lock = threading.Lock()
+_inst_market_disk_loaded = False
+_INST_MARKET_CACHE_FILE = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "data", "inst_market_cache.json")
+)
+
+
+def _load_inst_market_disk_cache():
+    global _inst_market_disk_loaded
+    if _inst_market_disk_loaded:
+        return
+    _inst_market_disk_loaded = True
+    if not os.path.exists(_INST_MARKET_CACHE_FILE):
+        return
+    try:
+        import json
+        with open(_INST_MARKET_CACHE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            now_ts = time.time()
+            for d_str, day_dict in raw.items():
+                if d_str not in _inst_market_cache and isinstance(day_dict, dict) and day_dict:
+                    _inst_market_cache[d_str] = (
+                        now_ts,
+                        {c: InstitutionalFlowItem(**v) for c, v in day_dict.items()},
+                    )
+    except Exception as e:
+        logger.warning(f"Failed to load inst market disk cache: {e}")
+
+
+def _save_inst_market_disk_cache():
+    try:
+        import json
+        os.makedirs(os.path.dirname(_INST_MARKET_CACHE_FILE), exist_ok=True)
+        payload = {}
+        for d_str, (_, day_dict) in _inst_market_cache.items():
+            if day_dict:
+                payload[d_str] = {c: v.model_dump() for c, v in day_dict.items()}
+        with open(_INST_MARKET_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+    except Exception as e:
+        logger.warning(f"Failed to save inst market disk cache: {e}")
+_market_margin_cache: dict[str, tuple[float, Optional[MarginFlowItem]]] = {}
+_market_margin_lock = threading.Lock()
+_market_margin_disk_loaded = False
+_MARKET_MARGIN_CACHE_FILE = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "..", "data", "market_margin_cache.json")
+)
+
+
+def _load_market_margin_disk_cache():
+    global _market_margin_disk_loaded
+    if _market_margin_disk_loaded:
+        return
+    _market_margin_disk_loaded = True
+    if not os.path.exists(_MARKET_MARGIN_CACHE_FILE):
+        return
+    try:
+        import json
+        with open(_MARKET_MARGIN_CACHE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            now_ts = time.time()
+            for d_str, item_dict in raw.items():
+                if d_str not in _market_margin_cache:
+                    item_obj = MarginFlowItem(**item_dict) if item_dict else None
+                    _market_margin_cache[d_str] = (now_ts, item_obj)
+    except Exception as e:
+        logger.warning(f"Failed to load market margin disk cache: {e}")
+
+
+def _save_market_margin_disk_cache():
+    try:
+        import json
+        os.makedirs(os.path.dirname(_MARKET_MARGIN_CACHE_FILE), exist_ok=True)
+        payload = {}
+        for d_str, (_, item_obj) in _market_margin_cache.items():
+            # 只將成功取得資料的日期寫入磁碟持久化，避免暫時性連線/限流失敗被永久快取為 null
+            if item_obj is not None:
+                payload[d_str] = item_obj.model_dump()
+        with open(_MARKET_MARGIN_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+    except Exception as e:
+        logger.warning(f"Failed to save market margin disk cache: {e}")
+
+
+def _parse_int_val(val: object) -> int:
+    try:
+        s = str(val).replace(",", "").strip()
+        if not s or s == "--":
+            return 0
+        return int(s)
+    except Exception:
+        return 0
+
+
+def _fetch_twse_market_margin_by_date(target_date: date) -> Optional[MarginFlowItem]:
+    """抓取指定日期的 TWSE 上市大盤信用交易統計（融資金額換算為億元）。"""
+    date_iso = target_date.strftime("%Y-%m-%d")
+    now_ts = time.time()
+    is_today = (target_date == date.today())
+
+    with _market_margin_lock:
+        cached = _market_margin_cache.get(date_iso)
+        if cached:
+            ts_saved, item = cached
+            if not is_today or (now_ts - ts_saved < 300):
+                return item
+
+    import requests
+    item: Optional[MarginFlowItem] = None
+    try:
+        ymd = target_date.strftime("%Y%m%d")
+        url = f"https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN?response=json&date={ymd}&selectType=MS"
+        r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=6)
+        if r.status_code == 200:
+            payload = r.json()
+            if payload.get("stat") == "OK":
+                tables = payload.get("tables", [])
+                if tables:
+                    rows = tables[0].get("data", [])
+                    short_prev = 0
+                    short_curr = 0
+                    amt_prev = 0
+                    amt_curr = 0
+                    has_amt = False
+                    for row in rows:
+                        if len(row) < 6:
+                            continue
+                        label = str(row[0]).strip()
+                        if "融券" in label:
+                            short_prev = _parse_int_val(row[4])
+                            short_curr = _parse_int_val(row[5])
+                        elif "融資金額" in label:
+                            amt_prev = _parse_int_val(row[4])
+                            amt_curr = _parse_int_val(row[5])
+                            has_amt = True
+                    if has_amt and amt_curr > 0:
+                        # 仟元 -> 億元 (除以 100,000)
+                        item = MarginFlowItem(
+                            date=date_iso,
+                            margin_balance=round(amt_curr / 100000.0, 2),
+                            margin_change=round((amt_curr - amt_prev) / 100000.0, 2),
+                            short_balance=short_curr,
+                            short_change=short_curr - short_prev,
+                        )
+    except Exception as e:
+        logger.debug(f"TWSE MI_MARGN MS fetch failed for {date_iso}: {e}")
+
+    with _market_margin_lock:
+        if item is not None or not is_today:
+            _market_margin_cache[date_iso] = (now_ts, item)
+    return item
+
+
+def _fetch_twse_market_margin_flow(max_days: int = 120) -> list[MarginFlowItem]:
+    """取得上市大盤近 max_days 個交易日之融資增減與餘額（單位：億元，含本機磁碟快取）。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _market_margin_lock:
+        _load_market_margin_disk_cache()
+        before_count = len(_market_margin_cache)
+
+    cur = date.today()
+    weekdays: list[date] = []
+    while len(weekdays) < max_days + 15:
+        if cur.weekday() < 5:
+            weekdays.append(cur)
+        cur -= timedelta(days=1)
+
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        res_list = list(ex.map(_fetch_twse_market_margin_by_date, weekdays))
+
+    with _market_margin_lock:
+        if len(_market_margin_cache) > before_count:
+            _save_market_margin_disk_cache()
+
+    items = [x for x in res_list if x is not None]
+    return items[:max_days]
+
+
+def _parse_int_shares_to_lots(val: object) -> int:
+    """將證交所/櫃買中心含逗號的股數字串轉換為張數 (四捨五入)。"""
+    try:
+        s = str(val).replace(",", "").strip()
+        if not s or s == "--":
+            return 0
+        return int(round(int(s) / 1000.0))
+    except Exception:
+        return 0
+
+
+def _fetch_market_institutional_by_date(target_date: date) -> dict[str, InstitutionalFlowItem]:
+    """抓取指定日期的全市場 (TWSE + TPEx) 三大法人買賣超 (單位：張)，並依日期快取。"""
+    date_iso = target_date.strftime("%Y-%m-%d")
+    now_ts = time.time()
+    is_today = (target_date == date.today())
+
+    with _inst_market_lock:
+        cached = _inst_market_cache.get(date_iso)
+        if cached:
+            ts_saved, data_map = cached
+            if not is_today or (now_ts - ts_saved < 300):
+                return data_map
+
+    import requests
+    headers = {"User-Agent": "Mozilla/5.0"}
+    result: dict[str, InstitutionalFlowItem] = {}
+
+    # 1. TWSE 上市三大法人 (T86)
+    try:
+        ymd = target_date.strftime("%Y%m%d")
+        twse_url = f"https://www.twse.com.tw/rwd/zh/fund/T86?response=json&date={ymd}&selectType=ALLBUT0999"
+        r = requests.get(twse_url, headers=headers, timeout=6)
+        if r.status_code == 200:
+            payload = r.json()
+            if payload.get("stat") == "OK":
+                for row in payload.get("data", []):
+                    if len(row) < 19:
+                        continue
+                    c = str(row[0]).strip()
+                    if not c:
+                        continue
+                    foreign = _parse_int_shares_to_lots(row[4]) + _parse_int_shares_to_lots(row[7])
+                    trust = _parse_int_shares_to_lots(row[10])
+                    dealer = _parse_int_shares_to_lots(row[11])
+                    total = _parse_int_shares_to_lots(row[18])
+                    result[c] = InstitutionalFlowItem(
+                        date=date_iso,
+                        foreign=foreign,
+                        trust=trust,
+                        dealer=dealer,
+                        total=total,
+                    )
+    except Exception as e:
+        logger.debug(f"TWSE T86 fetch failed for {date_iso}: {e}")
+
+    # 2. TPEx 上櫃三大法人
+    try:
+        slash_date = target_date.strftime("%Y/%m/%d")
+        tpex_url = f"https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade?type=Daily&sect=AL&date={slash_date}&response=json"
+        r = requests.get(tpex_url, headers=headers, timeout=6)
+        if r.status_code == 200:
+            payload = r.json()
+            tables = payload.get("tables", [])
+            if tables:
+                for row in tables[0].get("data", []):
+                    if len(row) < 24:
+                        continue
+                    c = str(row[0]).strip()
+                    if not c or c in result:
+                        continue
+                    foreign = _parse_int_shares_to_lots(row[10])
+                    trust = _parse_int_shares_to_lots(row[13])
+                    dealer = _parse_int_shares_to_lots(row[22])
+                    total = _parse_int_shares_to_lots(row[23])
+                    result[c] = InstitutionalFlowItem(
+                        date=date_iso,
+                        foreign=foreign,
+                        trust=trust,
+                        dealer=dealer,
+                        total=total,
+                    )
+    except Exception as e:
+        logger.debug(f"TPEx insti fetch failed for {date_iso}: {e}")
+
+    with _inst_market_lock:
+        # 若歷史日期抓不到資料（如國定假日），仍快取空字典 300s 避免重複請求；有資料則長期快取
+        if result or not is_today:
+            _inst_market_cache[date_iso] = (now_ts, result)
+    return result
+
+
+def _fetch_etf_institutional_flow(code: str, max_days: int = 22) -> list[InstitutionalFlowItem]:
+    """取得指定 ETF 近 20 個交易日的三大法人買賣超紀錄（含本機磁碟快取）。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _inst_market_lock:
+        _load_inst_market_disk_cache()
+        before_count = len(_inst_market_cache)
+
+    now = datetime.now()
+    cur = date.today() if now.hour >= 15 else (date.today() - timedelta(days=1))
+    weekdays: list[date] = []
+    while len(weekdays) < max_days + 5:
+        if cur.weekday() < 5:
+            weekdays.append(cur)
+        cur -= timedelta(days=1)
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        day_maps = list(ex.map(_fetch_market_institutional_by_date, weekdays))
+
+    with _inst_market_lock:
+        if len(_inst_market_cache) > before_count:
+            _save_inst_market_disk_cache()
+
+    items: list[InstitutionalFlowItem] = []
+    for d_map in day_maps:
+        if code in d_map:
+            items.append(d_map[code])
+            if len(items) >= max_days:
+                break
+    return items
+
+
+def _build_etf_chart_data(code: str, live_quote: Optional[dict] = None) -> Optional[StockAnalysisChartData]:
+    """透過 yfinance 取得 ETF 近一年日 K 線，拼接盤中即時報價並計算技術指標。"""
+    import math
+    now_ts = time.time()
+    base_data: Optional[StockAnalysisChartData] = None
+
+    cached = _etf_daily_cache.get(code)
+    if cached and (now_ts - cached[0] < 300):
+        base_data = cached[1]
+
+    if base_data is None:
+        stock_name = code
+        exchange = "TSE"
+        try:
+            from backend.app.services.quote_store import quote_store
+            with quote_store._lock:
+                quote_obj = quote_store._quotes.get(code)
+            if quote_obj:
+                if quote_obj.name:
+                    stock_name = quote_obj.name
+                if quote_obj.exchange:
+                    exchange = quote_obj.exchange.upper()
+        except Exception:
+            pass
+
+        suffixes = [".TWO", ".TW"] if exchange == "OTC" else [".TW", ".TWO"]
+        kline_bars: list[KlineBar] = []
+        try:
+            import yfinance as yf
+            for suffix in suffixes:
+                try:
+                    hist = yf.Ticker(f"{code}{suffix}").history(period="1y")
+                    if hist is None or hist.empty:
+                        continue
+                    for ts, row in hist.iterrows():
+                        o = float(row["Open"])
+                        h = float(row["High"])
+                        l = float(row["Low"])
+                        c = float(row["Close"])
+                        raw_vol = float(row["Volume"]) if "Volume" in row else 0.0
+                        if any(math.isnan(x) for x in (o, h, l, c, raw_vol)) or c <= 0 or raw_vol <= 0:
+                            continue
+                        kline_bars.append(
+                            KlineBar(
+                                date=ts.strftime("%m/%d"),
+                                open=round(o, 2),
+                                high=round(h, 2),
+                                low=round(l, 2),
+                                close=round(c, 2),
+                                volume=round(raw_vol / 1000.0, 1),
+                            )
+                        )
+                    if kline_bars:
+                        break
+                except Exception:
+                    continue
+        except Exception as e:
+            logger.warning(f"Failed to fetch ETF daily kline via yfinance for {code}: {e}")
+            return None
+
+        if not kline_bars:
+            return None
+
+        recalculate_indicators(kline_bars)
+        inst_data = _fetch_etf_institutional_flow(code)
+        base_data = StockAnalysisChartData(
+            code=code,
+            name=stock_name,
+            title=f"{code} {stock_name} ETF 技術分析",
+            lastUpdate=datetime.now().strftime("%Y-%m-%d %H:%M"),
+            kline=kline_bars,
+            institutional=inst_data,
+            margin=[],
+            holders=[],
+            isAppendedToday=False,
+        )
+        _etf_daily_cache[code] = (now_ts, base_data)
+
+    kline_copy = [b.model_copy() for b in base_data.kline]
+    is_appended = _append_live_quote_to_kline(code, kline_copy, live_quote, is_index=False) if live_quote else False
+
+    return StockAnalysisChartData(
+        code=base_data.code,
+        name=base_data.name,
+        title=base_data.title,
+        lastUpdate=datetime.now().strftime("%Y-%m-%d %H:%M") if is_appended else base_data.lastUpdate,
+        kline=kline_copy,
+        institutional=base_data.institutional,
+        margin=[],
+        holders=[],
+        isAppendedToday=is_appended,
+    )
+
+
 def parse_stock_report(
     code: str,
     live_quote: Optional[dict] = None,
     auto_generate: bool = True,
-    backfill: bool = True
+    backfill: bool = True,
+    lite: bool = False,
 ) -> Optional[StockAnalysisChartData]:
-    """解析 StockCenter 既有的 HTML 分析報告，若過期或無報告則連動 StockCenter 現場生成並持久化存檔（支援大盤指數）"""
+    """解析 StockCenter 既有的 HTML 分析報告，若啟用 USE_KLINE_DB_PIPELINE 則改走 kline_db + kline_live_cache 管線。"""
+    from backend.app.settings import settings
+    if settings.USE_KLINE_DB_PIPELINE:
+        return _query_kline_db_pipeline(code, interval="1d", lite=lite, live_quote=live_quote, allow_p1=backfill)
+
     if is_etf_or_bond(code):
-        logger.info(f"Stock {code} is ETF or Bond, skipping chart report.")
-        return None
+        return _build_etf_chart_data(code, live_quote)
 
     is_index = code in INDEX_CODE_MAP
     if is_index:
@@ -789,8 +1264,12 @@ def parse_stock_report(
                 recalculate_indicators(kline_bars)
                 is_appended = True
 
-    # 5.5 計算個股融資維持率與融資使用率
-    if not is_index and margin_data:
+    # 5.5 計算個股融資維持率與融資使用率；加權指數補齊最新 TWSE 大盤融資金額增減 (億元)
+    if is_index and code in ("IX0001", "TSE", "^TWII", "MKT01"):
+        twse_margin = _fetch_twse_market_margin_flow(120)
+        if twse_margin:
+            margin_data = twse_margin
+    elif not is_index and margin_data:
         try:
             from backend.app.services.margin_service import enrich_margin_data
             is_otc = bool(filepath and "(TWO)" in filepath)
@@ -812,24 +1291,38 @@ def parse_stock_report(
 
 _ma_cache: dict[str, tuple[float, Optional[dict]]] = {}
 
+def invalidate_ma_summary_cache(code: Optional[str] = None) -> None:
+    """Invalidate in-memory MA summary cache for a code (or all codes if None)."""
+    if code is None:
+        _ma_cache.clear()
+        return
+    from backend.app.repositories.kline_db import canonicalize_kline_code
+    _ma_cache.pop(code, None)
+    _ma_cache.pop(canonicalize_kline_code(code), None)
+
+
 def get_stock_ma_summary(code: str) -> Optional[dict]:
-    """獲取個股 MA5, MA10, MA20 與近 19 日收盤價快取，供即時均線指標比對 (快取 300 秒)"""
-    if is_etf_or_bond(code):
-        return None
+    """獲取個股/ETF MA5, MA10, MA20 與近 19 日收盤價快取，供即時均線指標比對 (快取 300 秒)"""
+    from backend.app.settings import settings
     now_ts = time.time()
     if code in _ma_cache:
         cached_ts, cached_val = _ma_cache[code]
         if now_ts - cached_ts < 300:
             return cached_val
 
-    chart_data = parse_stock_report(code, auto_generate=False, backfill=False)
+    chart_data = parse_stock_report(code, auto_generate=False, backfill=False, lite=True)
     if not chart_data or not chart_data.kline:
         _ma_cache[code] = (now_ts, None)
         return None
 
     bars = chart_data.kline
     last_bar = bars[-1]
-    recent_closes = [b.close for b in bars[-19:]]
+    if settings.USE_KLINE_DB_PIPELINE:
+        from datetime import timezone as _tz, timedelta as _td
+        today_tw = datetime.now(_tz(_td(hours=8))).strftime("%Y-%m-%d")
+        recent_closes = [b.close for b in bars if b.date < today_tw][-19:]
+    else:
+        recent_closes = [b.close for b in bars[-19:]]
 
     summary = {
         "code": code,
@@ -848,7 +1341,7 @@ def get_multiple_stocks_ma_summary(codes: list[str]) -> dict[str, dict]:
     from concurrent.futures import ThreadPoolExecutor
 
     res = {}
-    valid_codes = [c for c in codes if not is_etf_or_bond(c)]
+    valid_codes = list(codes)
     
     # 快速命中記憶體快取
     uncached = []
@@ -951,3 +1444,620 @@ def get_stock_intraday_trend(code: str) -> dict:
     return result
 
 
+_chart_60m_cache: dict[str, tuple[float, StockAnalysisChartData]] = {}
+
+INDEX_YF_MAP: dict[str, str] = {
+    "MKT01": "^TWII",
+    "MKT02": "^TWOII",
+    "MKT03": "^DJI",
+    "MKT04": "^IXIC",
+    "MKT05": "^SOX",
+}
+
+
+def get_60m_chart_data(
+    code: str,
+    live_quote: Optional[dict] = None,
+    lite: bool = False,
+) -> Optional[StockAnalysisChartData]:
+    """
+    取得個股、ETF 或指數之 60 分 K 線資料，並計算均線、布林、KD、RSI、DMI 指標。
+    啟用 USE_KLINE_DB_PIPELINE 時台股與 IX0001/IX0043 走 kline_db + kline_live_cache；美股維持 Yahoo。
+    """
+    from backend.app.settings import settings
+    if settings.USE_KLINE_DB_PIPELINE:
+        return _query_kline_db_pipeline(code, interval="60m", lite=lite, live_quote=live_quote)
+
+    now_ts = time.time()
+    cached = _chart_60m_cache.get(code)
+    if cached and (now_ts - cached[0] < 60):
+        return cached[1]
+
+    is_index = code in INDEX_CODE_MAP
+    stock_name = code
+    yf_symbols: list[str] = []
+
+    if is_index:
+        mkt_code, idx_name, _ = INDEX_CODE_MAP[code]
+        stock_name = idx_name
+        yf_sym = INDEX_YF_MAP.get(mkt_code)
+        if yf_sym:
+            yf_symbols = [yf_sym]
+    else:
+        from backend.app.services.quote_store import quote_store
+        with quote_store._lock:
+            quote_obj = quote_store._quotes.get(code)
+        if quote_obj and quote_obj.name:
+            stock_name = quote_obj.name
+        exchange = (quote_obj.exchange if quote_obj and quote_obj.exchange else "TSE").upper()
+        suffixes = [".TWO", ".TW"] if exchange == "OTC" else [".TW", ".TWO"]
+        yf_symbols = [f"{code}{s}" for s in suffixes]
+
+    kline_bars: list[KlineBar] = []
+    try:
+        import yfinance as yf
+        import math
+
+        for sym in yf_symbols:
+            try:
+                if not is_index:
+                    # Yahoo Finance 台股 60m 資料常遺失 09:00 成交量，改抓 30m 合併為完整 60 分 K
+                    df = yf.Ticker(sym).history(period="60d", interval="30m")
+                    if df is not None and not df.empty:
+                        buckets: dict[str, dict] = {}
+                        bucket_order: list[str] = []
+                        for ts_idx, row in df.iterrows():
+                            o = float(row["Open"])
+                            h = float(row["High"])
+                            l = float(row["Low"])
+                            c = float(row["Close"])
+                            if any(math.isnan(x) for x in (o, h, l, c)) or c <= 0:
+                                continue
+                            raw_vol = float(row["Volume"]) if "Volume" in row and not math.isnan(float(row["Volume"])) else 0.0
+                            hour_key = ts_idx.strftime("%m/%d %H:00")
+                            if hour_key not in buckets:
+                                buckets[hour_key] = {
+                                    "open": o,
+                                    "high": h,
+                                    "low": l,
+                                    "close": c,
+                                    "vol": max(0.0, raw_vol),
+                                }
+                                bucket_order.append(hour_key)
+                            else:
+                                b = buckets[hour_key]
+                                b["high"] = max(b["high"], h)
+                                b["low"] = min(b["low"], l)
+                                b["close"] = c
+                                b["vol"] += max(0.0, raw_vol)
+                        for hk in bucket_order:
+                            b = buckets[hk]
+                            kline_bars.append(
+                                KlineBar(
+                                    date=hk,
+                                    open=round(b["open"], 2),
+                                    high=round(b["high"], 2),
+                                    low=round(b["low"], 2),
+                                    close=round(b["close"], 2),
+                                    volume=round(b["vol"] / 1000.0, 2),
+                                )
+                            )
+                        if kline_bars:
+                            break
+
+                df = yf.Ticker(sym).history(period="90d", interval="60m")
+                if df is None or df.empty:
+                    continue
+                for ts_idx, row in df.iterrows():
+                    o = float(row["Open"])
+                    h = float(row["High"])
+                    l = float(row["Low"])
+                    c = float(row["Close"])
+                    if any(math.isnan(x) for x in (o, h, l, c)) or c <= 0:
+                        continue
+                    raw_vol = float(row["Volume"]) if "Volume" in row and not math.isnan(float(row["Volume"])) else 0.0
+                    # 台股個股轉為張數，其餘維持原始量
+                    vol = round(raw_vol / 1000.0, 2) if not is_index else round(raw_vol, 2)
+                    bar_date = ts_idx.strftime("%m/%d %H:%M")
+                    kline_bars.append(
+                        KlineBar(
+                            date=bar_date,
+                            open=round(o, 2),
+                            high=round(h, 2),
+                            low=round(l, 2),
+                            close=round(c, 2),
+                            volume=max(0.0, vol),
+                        )
+                    )
+                if kline_bars:
+                    break
+            except Exception as ex:
+                logger.warning(f"yfinance 60m fetch failed for {sym}: {ex}")
+                continue
+    except Exception as e:
+        logger.warning(f"Failed to fetch 60m chart data for {code}: {e}")
+        if not is_index:
+            return None
+
+    # 若為台股大盤/櫃買指數且 yfinance 無 60m 資料（例如 ^TWOII），改用 Shioaji kbars 補抓
+    if is_index and not kline_bars:
+        try:
+            mkt_code = INDEX_CODE_MAP[code][0]
+            if mkt_code in ("MKT01", "MKT02"):
+                from backend.app.services.shioaji_adapter import shioaji_adapter
+                sj_bars = shioaji_adapter.get_index_60m_kbars(mkt_code, days=60)
+                for b in sj_bars:
+                    kline_bars.append(KlineBar(**b))
+        except Exception as ex:
+            logger.warning(f"Shioaji 60m fallback failed for {code}: {ex}")
+
+    if not kline_bars:
+        return None
+
+    # 若有即時報價且最後一根價格過舊，僅更新最後一根收盤/高低價（不破壞 60 分結構）
+    is_appended = False
+    if live_quote and live_quote.get("last") and float(live_quote["last"]) > 0:
+        cur_p = round(float(live_quote["last"]), 2)
+        last_b = kline_bars[-1]
+        last_b.close = cur_p
+        last_b.high = max(last_b.high, cur_p)
+        last_b.low = min(last_b.low, cur_p)
+        is_appended = True
+
+    recalculate_indicators(kline_bars)
+
+    result = StockAnalysisChartData(
+        code=code,
+        name=stock_name,
+        title=f"{stock_name} ({code}) 60分K技術分析",
+        lastUpdate=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        kline=kline_bars,
+        institutional=[],
+        margin=[],
+        holders=[],
+        isAppendedToday=is_appended,
+    )
+    _chart_60m_cache[code] = (now_ts, result)
+    return result
+
+
+_US_INDEX_MKTS = frozenset({"MKT03", "MKT04", "MKT05"})
+
+
+def _build_us_index_daily_via_yahoo(
+    code: str,
+    live_quote: Optional[dict] = None,
+) -> Optional[StockAnalysisChartData]:
+    """Explicit Yahoo Finance (auto_adjust=False) 1D branch for US indices (^DJI/^IXIC/^SOX)."""
+    import math
+    import yfinance as yf
+
+    mkt_code, idx_name, _ = INDEX_CODE_MAP[code]
+    yf_sym = INDEX_YF_MAP.get(mkt_code)
+    if not yf_sym:
+        return None
+
+    kline_bars: list[KlineBar] = []
+    try:
+        hist = yf.Ticker(yf_sym).history(period="2y", interval="1d", auto_adjust=False)
+        if hist is not None and not hist.empty:
+            for ts_idx, row in hist.iterrows():
+                o = float(row["Open"])
+                h = float(row["High"])
+                l = float(row["Low"])
+                c = float(row["Close"])
+                v = float(row["Volume"]) if "Volume" in row and not math.isnan(float(row["Volume"])) else 0.0
+                if any(math.isnan(x) for x in (o, h, l, c)) or c <= 0 or v <= 0:
+                    continue
+                kline_bars.append(
+                    KlineBar(
+                        date=ts_idx.strftime("%Y-%m-%d"),
+                        open=round(o, 2),
+                        high=round(h, 2),
+                        low=round(l, 2),
+                        close=round(c, 2),
+                        volume=round(v, 2),
+                    )
+                )
+    except Exception as exc:
+        logger.warning(f"US index Yahoo 1d fetch failed for {code} ({yf_sym}): {exc}")
+        return None
+
+    if not kline_bars:
+        return None
+
+    is_appended = False
+    if live_quote and live_quote.get("last") and float(live_quote["last"]) > 0:
+        cur_p = round(float(live_quote["last"]), 2)
+        last_b = kline_bars[-1]
+        last_b.close = cur_p
+        last_b.high = max(last_b.high, cur_p)
+        last_b.low = min(last_b.low, cur_p)
+        is_appended = True
+
+    recalculate_indicators(kline_bars)
+    return StockAnalysisChartData(
+        code=code,
+        name=idx_name,
+        title=f"{idx_name} ({code}) 技術分析",
+        lastUpdate=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        kline=kline_bars,
+        institutional=[],
+        margin=[],
+        holders=[],
+        isAppendedToday=is_appended,
+        source="yahoo_raw",
+        backfillStatus="ready",
+        barCount=len(kline_bars),
+    )
+
+
+def _fetch_yahoo_raw_fallback(
+    canon_code: str,
+    interval: str = "1d",
+    *,
+    is_us_index: bool = False,
+) -> list[dict]:
+    """Fallback Yahoo Finance fetch (auto_adjust=False, Volume<=0 filtered). Never raises."""
+    import math
+    try:
+        import yfinance as yf
+    except Exception:
+        return []
+
+    if canon_code in INDEX_CODE_MAP:
+        mkt_code = INDEX_CODE_MAP[canon_code][0]
+        yf_sym = INDEX_YF_MAP.get(mkt_code)
+        yf_symbols = [yf_sym] if yf_sym else []
+        is_idx = True
+    else:
+        is_idx = False
+        exchange = "TSE"
+        try:
+            from backend.app.services.quote_store import quote_store
+            with quote_store._lock:
+                q_obj = quote_store._quotes.get(canon_code)
+                if q_obj and q_obj.exchange:
+                    exchange = q_obj.exchange.upper()
+        except Exception:
+            pass
+        suffixes = [".TWO", ".TW"] if exchange == "OTC" else [".TW", ".TWO"]
+        yf_symbols = [f"{canon_code}{s}" for s in suffixes]
+
+    for sym in yf_symbols:
+        try:
+            if interval == "1d":
+                df = yf.Ticker(sym).history(period="2y", interval="1d", auto_adjust=False)
+                if df is None or df.empty:
+                    continue
+                out = []
+                for ts_idx, row in df.iterrows():
+                    o, h, l, c = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
+                    v = float(row["Volume"]) if "Volume" in row and not math.isnan(float(row["Volume"])) else 0.0
+                    if any(math.isnan(x) for x in (o, h, l, c)) or c <= 0 or v <= 0:
+                        continue
+                    vol_val = round(v, 2) if is_us_index else (0.0 if is_idx else round(v / 1000.0, 2))
+                    out.append({
+                        "date": ts_idx.strftime("%Y-%m-%d"),
+                        "open": round(o, 2),
+                        "high": round(h, 2),
+                        "low": round(l, 2),
+                        "close": round(c, 2),
+                        "volume": vol_val,
+                    })
+                if out:
+                    return out
+            else:
+                yf_int = "60m" if is_idx else "30m"
+                df = yf.Ticker(sym).history(period="60d", interval=yf_int, auto_adjust=False)
+                if df is None or df.empty:
+                    continue
+                buckets: dict[str, dict] = {}
+                for ts_idx, row in df.iterrows():
+                    o, h, l, c = float(row["Open"]), float(row["High"]), float(row["Low"]), float(row["Close"])
+                    v = float(row["Volume"]) if "Volume" in row and not math.isnan(float(row["Volume"])) else 0.0
+                    if any(math.isnan(x) for x in (o, h, l, c)) or c <= 0 or v <= 0:
+                        continue
+                    hk = ts_idx.strftime("%Y-%m-%d %H:00")
+                    vol_val = v if is_us_index else (0.0 if is_idx else v / 1000.0)
+                    if hk not in buckets:
+                        buckets[hk] = {"date": hk, "open": o, "high": h, "low": l, "close": c, "volume": vol_val}
+                    else:
+                        b = buckets[hk]
+                        b["high"] = max(b["high"], h)
+                        b["low"] = min(b["low"], l)
+                        b["close"] = c
+                        b["volume"] += vol_val
+                if buckets:
+                    return [
+                        {
+                            "date": k,
+                            "open": round(b["open"], 2),
+                            "high": round(b["high"], 2),
+                            "low": round(b["low"], 2),
+                            "close": round(b["close"], 2),
+                            "volume": round(b["volume"], 2),
+                        }
+                        for k, b in sorted(buckets.items())
+                    ]
+        except Exception as exc:
+            logger.debug(f"Yahoo fallback error for {sym} ({interval}): {exc}")
+            continue
+    return []
+
+
+_chips_html_cache: dict[str, tuple[float, list[InstitutionalFlowItem], list[MarginFlowItem], list[HolderFlowItem]]] = {}
+
+
+def _load_chips_margin_holders_for_pipeline(
+    canon: str,
+    kline_bars: list[KlineBar],
+) -> tuple[list[InstitutionalFlowItem], list[MarginFlowItem], list[HolderFlowItem]]:
+    """Load institutional, margin (enriched), and holder data from StockCenter HTML/TWSE with mtime cache."""
+    if canon == "IX0001":
+        twse_margin = _fetch_twse_market_margin_flow(120)
+        return [], twse_margin or [], []
+
+    if canon in INDEX_CODE_MAP:
+        return [], [], []
+
+    if is_etf_or_bond(canon):
+        return _fetch_etf_institutional_flow(canon), [], []
+
+    fp = find_stock_report_path(canon)
+    if not fp or not os.path.exists(fp):
+        # Trigger non-blocking background StockCenter generation for newly added stocks
+        try:
+            lock = _get_generation_lock(canon)
+            if lock.acquire(blocking=False):
+                def _bg_gen():
+                    try:
+                        generate_stock_report_via_stockcenter(canon)
+                    finally:
+                        lock.release()
+                threading.Thread(target=_bg_gen, daemon=True).start()
+        except Exception:
+            pass
+        return [], [], []
+
+    try:
+        mtime = os.path.getmtime(fp)
+    except OSError:
+        mtime = 0.0
+
+    cached = _chips_html_cache.get(canon)
+    if cached and cached[0] == mtime:
+        inst_data = [x.model_copy() for x in cached[1]]
+        margin_data = [x.model_copy() for x in cached[2]]
+        holders_data = [x.model_copy() for x in cached[3]]
+    else:
+        with open(fp, "r", encoding="utf-8") as f:
+            html = f.read()
+        soup = BeautifulSoup(html, "html.parser")
+        tables = soup.find_all("table")
+
+        inst_data = []
+        for t in tables:
+            headers = [th.get_text(strip=True) for th in t.find_all("th")]
+            if "外資" in headers and "投信" in headers and "自營" in headers:
+                for r in t.find_all("tr")[1:]:
+                    cols = [td.get_text(strip=True) for td in r.find_all("td")]
+                    if len(cols) >= 5 and "累計" not in cols[0]:
+                        try:
+                            inst_data.append(InstitutionalFlowItem(
+                                date=cols[0],
+                                foreign=int(cols[1].replace("+", "").replace(",", "")),
+                                trust=int(cols[2].replace("+", "").replace(",", "")),
+                                dealer=int(cols[3].replace("+", "").replace(",", "")),
+                                total=int(cols[4].replace("+", "").replace(",", "")),
+                            ))
+                        except Exception:
+                            pass
+                break
+
+        margin_data = []
+        for t in tables:
+            headers = [th.get_text(strip=True) for th in t.find_all("th")]
+            if "融資餘額(億)" in headers or ("融資餘額" in headers and "融券餘額" in headers):
+                for r in t.find_all("tr")[1:]:
+                    cols = [td.get_text(strip=True) for td in r.find_all("td")]
+                    if len(cols) >= 5:
+                        try:
+                            if "融資餘額(億)" in headers:
+                                margin_data.append(MarginFlowItem(
+                                    date=cols[0],
+                                    margin_change=int(float(cols[1].replace("+", "").replace(",", "")) * 100),
+                                    margin_balance=int(float(cols[2].replace(",", "")) * 100),
+                                    short_change=int(cols[3].replace("+", "").replace(",", "")),
+                                    short_balance=int(cols[4].replace(",", "")),
+                                ))
+                            elif re.match(r"^\d{4}-\d{2}-\d{2}$", cols[0]):
+                                margin_data.append(MarginFlowItem(
+                                    date=cols[0],
+                                    margin_balance=int(cols[1].replace(",", "")),
+                                    margin_change=int(cols[2].replace("+", "").replace(",", "")),
+                                    short_balance=int(cols[3].replace(",", "")),
+                                    short_change=int(cols[4].replace("+", "").replace(",", "")),
+                                ))
+                        except Exception:
+                            pass
+                break
+
+        holders_data = []
+        for t in tables:
+            headers = [th.get_text(strip=True) for th in t.find_all("th")]
+            if "400張以上" in headers and "1000張以上" in headers:
+                for r in t.find_all("tr")[1:]:
+                    cols = [td.get_text(strip=True) for td in r.find_all("td")]
+                    if len(cols) >= 6 and re.match(r"^\d{4}-\d{2}-\d{2}$", cols[0]):
+                        try:
+                            holders_data.append(HolderFlowItem(
+                                date=cols[0],
+                                over400_pct=float(cols[1].replace("%", "")),
+                                over600_pct=float(cols[2].replace("%", "")),
+                                over800_pct=float(cols[3].replace("%", "")),
+                                over1000_pct=float(cols[4].replace("%", "")),
+                                retail_pct=float(cols[5].replace("%", "")),
+                                total_holders=int(cols[6].replace(",", "")) if len(cols) > 6 else 0,
+                            ))
+                        except Exception:
+                            pass
+                holders_data.sort(key=lambda x: x.date)
+                break
+
+        _chips_html_cache[canon] = (
+            mtime,
+            [x.model_copy() for x in inst_data],
+            [x.model_copy() for x in margin_data],
+            [x.model_copy() for x in holders_data],
+        )
+
+    if margin_data and kline_bars:
+        try:
+            from backend.app.services.margin_service import enrich_margin_data
+            is_otc = bool(fp and "(TWO)" in fp)
+            enrich_margin_data(canon, is_otc, kline_bars, margin_data)
+        except Exception as e:
+            logger.warning(f"Failed to enrich margin metrics for {canon}: {e}")
+
+    return inst_data, margin_data, holders_data
+
+
+def _query_kline_db_pipeline(
+    code: str,
+    interval: str = "1d",
+    lite: bool = False,
+    live_quote: Optional[dict] = None,
+    allow_p1: bool = True,
+) -> Optional[StockAnalysisChartData]:
+    """Unified kline_db + kline_live_cache read path (ERR-02, ERR-03, ERR-06)."""
+    from backend.app.repositories.kline_db import (
+        canonicalize_kline_code,
+        get_60m_bars,
+        get_daily_bars,
+        get_sync_meta,
+    )
+    from backend.app.services.kline_aggregator import kline_aggregator
+    from backend.app.services.kline_backfill import kline_backfill
+    from backend.app.services.shioaji_adapter import shioaji_adapter
+
+    # US indices stay on Yahoo Finance (explicit 1d & 60m branches)
+    if code in INDEX_CODE_MAP and INDEX_CODE_MAP[code][0] in _US_INDEX_MKTS:
+        if interval == "1d":
+            return _build_us_index_daily_via_yahoo(code, live_quote)
+        bars_raw = _fetch_yahoo_raw_fallback(code, interval="60m", is_us_index=True)
+        if not bars_raw:
+            return None
+        kline_bars = [KlineBar(**b) for b in bars_raw]
+        recalculate_indicators(kline_bars)
+        idx_name = INDEX_CODE_MAP[code][1]
+        return StockAnalysisChartData(
+            code=code,
+            name=idx_name,
+            title=f"{idx_name} ({code}) 60分K技術分析",
+            lastUpdate=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            kline=kline_bars,
+            institutional=[],
+            margin=[],
+            holders=[],
+            isAppendedToday=False,
+            source="yahoo_raw",
+            backfillStatus="ready",
+            barCount=len(kline_bars),
+        )
+
+    canon = canonicalize_kline_code(code)
+    stock_name = INDEX_CODE_MAP[canon][1] if canon in INDEX_CODE_MAP else canon
+    if canon not in INDEX_CODE_MAP:
+        try:
+            from backend.app.services.quote_store import quote_store
+            with quote_store._lock:
+                q_obj = quote_store._quotes.get(canon)
+                if q_obj and q_obj.name:
+                    stock_name = q_obj.name
+        except Exception:
+            pass
+
+    cold_rows = get_daily_bars(canon) if interval == "1d" else get_60m_bars(canon)
+    hot_daily, hot_hourly = kline_aggregator.get_hot_bars(canon)
+
+    used_source = cold_rows[-1]["source"] if cold_rows else ("shioaji_live" if (hot_daily or hot_hourly) else "none")
+
+    # Unsubscribed/cold symbols OR newly initialized DB (< 20 bars): fetch 180d via P1 (< 2s) when interactive
+    if allow_p1 and len(cold_rows) < 20:
+        p1_d, p1_h = kline_backfill.fetch_on_demand_p1_sync(canon, days=180)
+        if interval == "1d" and len(p1_d) > len(cold_rows):
+            cold_rows = p1_d
+            used_source = "shioaji_kbars"
+        elif interval == "60m" and len(p1_h) > len(cold_rows):
+            cold_rows = p1_h
+            used_source = "shioaji_kbars"
+
+    # Merge Cold + Hot (Hot overwrites Cold by date/ts key -> zero duplicate today bars)
+    merged: dict[str, dict] = {}
+    for row in cold_rows:
+        dt_key = row.get("bar_date") or row.get("bar_ts") or row.get("date")
+        if dt_key:
+            merged[dt_key] = {
+                "date": dt_key,
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row["volume"]),
+            }
+
+    is_appended = False
+    if interval == "1d" and hot_daily:
+        merged[hot_daily["date"]] = dict(hot_daily)
+        is_appended = True
+    elif interval == "60m" and hot_hourly:
+        for hb in hot_hourly:
+            merged[hb["date"]] = dict(hb)
+        is_appended = True
+
+    # ERR-02: if Shioaji offline/unlogged-in & DB empty, degrade gracefully to Yahoo (auto_adjust=False)
+    if not merged:
+        fb_bars = _fetch_yahoo_raw_fallback(canon, interval=interval)
+        for b in fb_bars:
+            merged[b["date"]] = b
+        if fb_bars:
+            used_source = "yahoo_raw"
+
+    kline_bars = [KlineBar(**merged[k]) for k in sorted(merged.keys())]
+    if kline_bars:
+        recalculate_indicators(kline_bars)
+
+    meta = get_sync_meta(canon)
+    raw_status = meta["status"] if meta else None
+    if raw_status == "error":
+        backfill_status = "partial" if kline_bars else "error"
+    elif raw_status in ("ready", "queued", "backfilling"):
+        backfill_status = raw_status
+    else:
+        backfill_status = "ready" if kline_bars else "queued"
+
+    # Non-lite 1d: attach institutional, margin (enriched), and holders from StockCenter HTML/TWSE cache
+    inst_data: list[InstitutionalFlowItem] = []
+    margin_data: list[MarginFlowItem] = []
+    holder_data: list[HolderFlowItem] = []
+    if not lite and interval == "1d":
+        try:
+            inst_data, margin_data, holder_data = _load_chips_margin_holders_for_pipeline(canon, kline_bars)
+        except Exception as exc:
+            logger.debug(f"Optional chips/margin/holders load failed for {canon}: {exc}")
+
+    return StockAnalysisChartData(
+        code=code,
+        name=stock_name,
+        title=f"{stock_name} ({code}) {'60分K' if interval == '60m' else ''}技術分析",
+        lastUpdate=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        kline=kline_bars,
+        institutional=inst_data,
+        margin=margin_data,
+        holders=holder_data,
+        isAppendedToday=is_appended,
+        source=used_source,
+        backfillStatus=backfill_status,
+        barCount=len(kline_bars),
+    )

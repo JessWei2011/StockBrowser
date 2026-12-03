@@ -8,12 +8,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, RedirectResponse
 from backend.app.settings import settings
 from backend.app.repositories.db import init_db
+from backend.app.repositories.kline_db import init_kline_db, kline_db_writer
 from backend.app.services.shioaji_adapter import shioaji_adapter
 from backend.app.services.publisher import publisher
 from backend.app.services.watchlist_service import watchlist_service
 from backend.app.services.announcement_service import announcement_service
 from backend.app.services.yahoo_market_service import yahoo_market_service
 from backend.app.services.smart_order_service import smart_order_service
+from backend.app.services.kline_backfill import kline_backfill
 from backend.app.api.rest import router as rest_router
 from backend.app.api.ws import router as ws_router
 
@@ -28,6 +30,7 @@ async def lifespan(app: FastAPI):
     logger.info("Starting StockBrowser application...")
     # 1. 初始化資料庫與 schema
     await init_db()
+    init_kline_db()
     
     # 2. 啟動 Shioaji Adapter
     loop = asyncio.get_running_loop()
@@ -51,13 +54,19 @@ async def lifespan(app: FastAPI):
     # 8. 啟動智慧預約單即時盯盤引擎
     await smart_order_service.start()
 
+    # 8b. 啟動 K 線背景補洞、整點校對與收盤歸檔排程
+    await kline_backfill.start()
+
     # 9. 背景預熱所有自選股均線快取，加速首次 /api/v1/bootstrap 載入
     async def _prewarm_ma_cache():
         try:
             from backend.app.repositories import db as repo_db
             from backend.app.services.stock_chart_service import get_multiple_stocks_ma_summary
             groups = await repo_db.get_all_groups()
-            all_codes = list({it.code for g in groups for it in g.items})
+            all_codes = list({
+                it.code for g in groups for it in g.items
+                if it.securityType != "DIVIDER" and not it.code.startswith("/")
+            })
             if all_codes:
                 await asyncio.to_thread(get_multiple_stocks_ma_summary, all_codes)
                 logger.info(f"Pre-warmed MA summary cache for {len(all_codes)} stocks.")
@@ -70,11 +79,13 @@ async def lifespan(app: FastAPI):
     yield
     
     logger.info("Shutting down StockBrowser application...")
+    await kline_backfill.stop()
     await smart_order_service.stop()
     await yahoo_market_service.stop()
     await publisher.stop()
     await announcement_service.stop()
     shioaji_adapter.stop()
+    kline_db_writer.stop()
     logger.info("StockBrowser shutdown complete.")
 
 app = FastAPI(title="StockBrowser", lifespan=lifespan)

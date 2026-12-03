@@ -106,3 +106,31 @@ def test_quote_store_limit_up_down():
     _, quotes = store.get_all_quotes()
     assert quotes["2330"].limitUp == 112.0
     assert quotes["2330"].limitDown == 88.0
+
+
+def test_quote_store_clear_disposition_status():
+    store = QuoteStore()
+    store.init_or_get_quote(
+        "3491",
+        name="昇達科",
+        exchange="OTC",
+        is_attention=True,
+        disposition_level=1,
+        disposition_period="11/19~11/27",
+    )
+
+    # 未傳入 disposition_period 時應保留原值
+    assert store.update_quote("3491", last=1620.0) is True
+    assert store.get_all_quotes()[1]["3491"].dispositionPeriod == "11/19~11/27"
+
+    # 明確傳入 None / 0 / False 時應清除處置與注意狀態
+    assert store.update_quote(
+        "3491",
+        is_attention=False,
+        disposition_level=0,
+        disposition_period=None,
+    ) is True
+    q = store.get_all_quotes()[1]["3491"]
+    assert q.isAttention is False
+    assert q.dispositionLevel == 0
+    assert q.dispositionPeriod is None

@@ -122,9 +122,16 @@ class AiNoteService:
             logger.info(f"Successfully generated and cached AI note for {code} ({name})")
             return saved
 
+    GEMINI_FALLBACK_MODELS = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest",
+        "gemini-3.1-flash-lite",
+    ]
+
     def _call_gemini_api(self, api_key: str, prompt: str) -> dict:
-        """同步呼叫 Gemini 2.5 Flash API，傳回解析後的 dict"""
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+        """同步呼叫 Gemini API（含多模型自動備援），傳回解析後的 dict"""
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -134,37 +141,49 @@ class AiNoteService:
             }
         }
         data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                res = json.loads(resp.read().decode("utf-8"))
-                candidates = res.get("candidates", [])
-                if not candidates:
-                    return {"error": "Gemini API 未回傳內容"}
-                text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                if not text:
-                    return {"error": "Gemini API 回傳空內容"}
-                # 清除可能的 markdown code fence
-                clean_text = text.strip()
-                if clean_text.startswith("```json"):
-                    clean_text = clean_text[7:]
-                if clean_text.startswith("```"):
-                    clean_text = clean_text[3:]
-                if clean_text.endswith("```"):
-                    clean_text = clean_text[:-3]
-                clean_text = clean_text.strip()
-                parsed = json.loads(clean_text)
-                return parsed
-        except urllib.error.HTTPError as e:
+        last_error = "未知錯誤"
+
+        for model_name in self.GEMINI_FALLBACK_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
             try:
-                err_body = e.read().decode("utf-8")
-                logger.error(f"Gemini API HTTP Error {e.code}: {err_body}")
-                return {"error": f"HTTP {e.code}: {e.reason}"}
-            except Exception:
-                return {"error": f"HTTP {e.code}"}
-        except Exception as e:
-            logger.error(f"Gemini API request exception: {e}")
-            return {"error": str(e)}
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                    candidates = res.get("candidates", [])
+                    if not candidates:
+                        last_error = f"{model_name} 未回傳內容"
+                        continue
+                    text = candidates[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                    if not text:
+                        last_error = f"{model_name} 回傳空內容"
+                        continue
+                    # 清除可能的 markdown code fence
+                    clean_text = text.strip()
+                    if clean_text.startswith("```json"):
+                        clean_text = clean_text[7:]
+                    if clean_text.startswith("```"):
+                        clean_text = clean_text[3:]
+                    if clean_text.endswith("```"):
+                        clean_text = clean_text[:-3]
+                    clean_text = clean_text.strip()
+                    parsed = json.loads(clean_text)
+                    return parsed
+            except urllib.error.HTTPError as e:
+                try:
+                    err_body = e.read().decode("utf-8")
+                except Exception:
+                    err_body = ""
+                logger.warning(f"Gemini model {model_name} HTTP Error {e.code}: {err_body}")
+                last_error = f"HTTP {e.code}: {e.reason}"
+                if e.code in (404, 429, 500, 502, 503, 504):
+                    continue
+                return {"error": last_error}
+            except Exception as e:
+                logger.warning(f"Gemini model {model_name} exception: {e}")
+                last_error = str(e)
+                continue
+
+        return {"error": last_error}
 
     async def update_note(self, code: str, business: str, customers: str, ai_relation: str, name: str = "") -> dict:
         """手動更新筆記內容"""

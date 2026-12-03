@@ -4,7 +4,8 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from backend.app.services.publisher import publisher
 from backend.app.services.quote_store import quote_store, now_iso
 
-from backend.app.services.shioaji_adapter import shioaji_adapter
+from backend.app.services.shioaji_adapter import shioaji_adapter, is_taiwan_market_open
+from backend.app.services.market_calendar_service import is_chart_live_window
 
 logger = logging.getLogger("ws")
 router = APIRouter()
@@ -24,6 +25,15 @@ async def quotes_websocket(websocket: WebSocket):
         "positions": shioaji_adapter.get_positions_detail(),
         "wealthSummary": shioaji_adapter.get_live_wealth_summary(),
         "marketIndices": shioaji_adapter.market_indices,
+        "upstream": {
+            "connected": shioaji_adapter.is_connected,
+            "loggedIn": shioaji_adapter.is_logged_in,
+            "lastQuoteTime": shioaji_adapter.last_quote_time,
+            "subscribedCount": len(shioaji_adapter.subscribed_codes),
+            "maxAllowed": 96,
+            "isMarketOpen": is_taiwan_market_open(),
+            "isChartLiveWindow": is_chart_live_window(),
+        },
     }
     await websocket.send_text(json.dumps(snapshot_msg))
 

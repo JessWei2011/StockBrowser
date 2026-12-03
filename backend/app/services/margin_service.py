@@ -3,6 +3,7 @@ import logging
 import os
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -139,16 +140,21 @@ def enrich_margin_data(
     quota_info = quotas.get(code)
     limit = quota_info.get("limit") if quota_info else None
 
-    # 2. 建立 K 線收盤價速查表
+    # 2. 建立 K 線收盤價速查表（同時相容 YYYY-MM-DD 與 MM/DD 雙格式，動態推斷年份）
     price_map: dict[str, float] = {}
+    tw_now = datetime.now(timezone(timedelta(hours=8)))
     for k in kline_bars:
         price_map[k.date] = k.close
-        if "/" in k.date:
+        if "/" in k.date and "-" not in k.date:
             parts = k.date.split("/")
             if len(parts) == 2:
                 m_str, d_str = parts
-                # 兼容 2026-MM-DD
-                price_map[f"2026-{m_str.zfill(2)}-{d_str.zfill(2)}"] = k.close
+                try:
+                    m_int = int(m_str)
+                    yr = tw_now.year - 1 if m_int > tw_now.month + 1 else tw_now.year
+                    price_map[f"{yr}-{m_str.zfill(2)}-{d_str.zfill(2)}"] = k.close
+                except ValueError:
+                    pass
 
     # 3. 建立融資歷史增減與餘額序列（優先讀取 StockCenter/cache/{code}.json 獲取長達 60~90 天更精確的成本基期）
     mg_history: list[tuple[str, int, int]] = []

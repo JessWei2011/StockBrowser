@@ -18,7 +18,7 @@ export const StockNotePopover: React.FC<StockNotePopoverProps> = ({
   name,
   isOpen,
   onClose,
-  targetRect,
+  targetRect: _targetRect,
   cachedNote,
   onNoteUpdated,
 }) => {
@@ -106,56 +106,6 @@ export const StockNotePopover: React.FC<StockNotePopoverProps> = ({
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
-
-  // 計算彈出框定位
-  let popoverStyle: React.CSSProperties = {};
-  const isMobile = window.innerWidth <= 768;
-
-  if (isMobile) {
-    popoverStyle = {
-      position: 'fixed',
-      left: '16px',
-      right: '16px',
-      bottom: '24px',
-      maxWidth: 'calc(100vw - 32px)',
-      zIndex: 99999,
-    };
-  } else if (targetRect) {
-    const popoverWidth = 360;
-    let left = targetRect.right - popoverWidth;
-    let top = targetRect.bottom + 8;
-
-    // 防止超出右邊界
-    if (left + popoverWidth > window.innerWidth - 16) {
-      left = window.innerWidth - popoverWidth - 16;
-    }
-    // 防止超出左邊界
-    if (left < 16) {
-      left = 16;
-    }
-    // 防止超出下邊界（若下方空間不足則往上彈）
-    const estimatedHeight = 320;
-    if (top + estimatedHeight > window.innerHeight - 16) {
-      top = Math.max(16, targetRect.top - estimatedHeight - 8);
-    }
-
-    popoverStyle = {
-      position: 'fixed',
-      top: `${top}px`,
-      left: `${left}px`,
-      width: `${popoverWidth}px`,
-      zIndex: 99999,
-    };
-  } else {
-    popoverStyle = {
-      position: 'fixed',
-      top: '50%',
-      left: '50%',
-      transform: 'translate(-50%, -50%)',
-      width: '360px',
-      zIndex: 99999,
-    };
-  }
 
   const handleRegenerate = async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -333,17 +283,13 @@ export const StockNotePopover: React.FC<StockNotePopoverProps> = ({
   };
 
   return createPortal(
-    <>
-      {/* 遮罩背景 (手機版使用暗幕，電腦版為透明可點擊) */}
-      <div
-        className={`note-popover-backdrop ${isMobile ? 'backdrop-mobile' : 'backdrop-desktop'}`}
-        onClick={onClose}
-      />
-
+    <div
+      className="note-popover-backdrop"
+      onClick={onClose}
+    >
       <div
         ref={popoverRef}
         className="stock-note-popover-card"
-        style={popoverStyle}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 頂部標題列 */}
@@ -405,7 +351,7 @@ export const StockNotePopover: React.FC<StockNotePopoverProps> = ({
           </div>
         )}
       </div>
-    </>,
+    </div>,
     document.body
   );
 };
