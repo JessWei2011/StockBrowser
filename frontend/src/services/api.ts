@@ -386,6 +386,32 @@ export async function fetchCalendarMonth(year?: number, month?: number): Promise
   return res.json();
 }
 
+export interface CalendarCalibrateResult {
+  status: 'ok' | 'error';
+  error?: string;
+  updatedCount: number;
+  checkedMonths?: string[];
+  changes: Array<{
+    eventKey: string;
+    tag: string;
+    oldDate: string;
+    newDate: string;
+    reason: string;
+  }>;
+  summary?: string;
+  calibratedAt?: string;
+}
+
+export async function calibrateCalendarEvents(monthsAhead: number = 3): Promise<CalendarCalibrateResult> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/v1/calendar/calibrate?months_ahead=${monthsAhead}`,
+    { method: 'POST' },
+    60000
+  );
+  if (!res.ok) throw new Error('行事曆線上校正請求失敗');
+  return res.json();
+}
+
 export async function fetchGlobalIndices(): Promise<import('../types').GlobalIndicesResponse> {
   const res = await fetchWithTimeout(`${API_BASE}/api/v1/global-indices`);
   if (!res.ok) throw new Error('無法取得國際股市行情');
@@ -451,6 +477,19 @@ export async function updateStockAiNote(
 export async function fetchStockIntraday(code: string): Promise<import('../types').StockIntradayResponse> {
   const res = await fetchWithTimeout(`${API_BASE}/api/v1/stocks/${encodeURIComponent(code)}/intraday`, {}, 10000);
   if (!res.ok) throw new Error(`無法取得 ${code} 當日分時走勢`);
+  return res.json();
+}
+
+export async function fetchTsmcSpread(refresh: boolean = false): Promise<import('../types').TsmcSpreadState> {
+  const url = refresh ? `${API_BASE}/api/v1/tsmc-spread?refresh=true` : `${API_BASE}/api/v1/tsmc-spread`;
+  const res = await fetchWithTimeout(url, {}, 10000);
+  if (!res.ok) throw new Error('無法取得台積電期現價差數據');
+  return res.json();
+}
+
+export async function refreshTsmcSpread(): Promise<import('../types').TsmcSpreadState> {
+  const res = await fetchWithTimeout(`${API_BASE}/api/v1/tsmc-spread/refresh`, { method: 'POST' }, 10000);
+  if (!res.ok) throw new Error('刷新台積電期現價差失敗');
   return res.json();
 }
 

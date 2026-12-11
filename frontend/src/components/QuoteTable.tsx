@@ -468,7 +468,7 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                     {formatPrice(q?.open)}
                   </td>
 
-                  {/* 均線燈號與操作欄位 (個股顯示 5MA/10MA/20MA 燈號，ETF與債券不用；非財神簿保留刪除鍵) */}
+                  {/* 均線燈號與操作欄位 (個股顯示 5MA/10MA/20MA/60MA 燈號，ETF與債券不用；非財神簿保留刪除鍵) */}
                   <td className="td-action">
                     {(() => {
                       const isEtfOrBond = item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase());
@@ -478,7 +478,7 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
 
                       return (
                         <div className="action-cell-content">
-                          {/* 均線標籤（依即時均線價位由高到低排序，站上亮燈、跌落熄燈）：個股顯示，ETF與債券不用 */}
+                          {/* 均線標籤（依即時均線價位由高到低排序，對齊 K 線由上而下順序，站上亮燈、跌落熄燈）：個股顯示，ETF與債券不用 */}
                           {!isEtfOrBond ? (
                             <div className="ma-tag-group">
                               {sortedMaTags.map((tag) => (

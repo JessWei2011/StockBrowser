@@ -20,6 +20,8 @@ interface HeaderProps {
   onOpenEditGroup: () => void;
   onOpenCalendar?: () => void;
   onOpenNews?: () => void;
+  defaultKlineInterval?: '1d' | '60m';
+  onToggleDefaultKlineInterval?: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -40,6 +42,8 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenEditGroup,
   onOpenCalendar,
   onOpenNews,
+  defaultKlineInterval = '1d',
+  onToggleDefaultKlineInterval,
 }) => {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<InstrumentSearchResult[]>([]);
@@ -305,45 +309,58 @@ export const Header: React.FC<HeaderProps> = ({
           共 <strong className="count-highlight">{subscribedCount}/{maxSubscribed}</strong> 檔自選股
         </div>
 
-        <button className="btn-icon" title="重新載入" onClick={onRefresh}>
-          ↻
-        </button>
-
-        {onOpenCalendar && (
-          <button
-            className="btn-action btn-calendar-action"
-            title="開啟投資事件月行事曆 (期指結算、美國總經、自選與權值股事件)"
-            onClick={onOpenCalendar}
-          >
-            📅 行事曆
+        <div className="header-toolbar-dock">
+          <button className="btn-icon" title="重新載入" onClick={onRefresh}>
+            🔄
           </button>
-        )}
 
-        {onOpenNews && (
+          {onToggleDefaultKlineInterval && (
+            <button
+              type="button"
+              className={`btn-action btn-default-kline ${defaultKlineInterval === '60m' ? 'is-60m' : ''}`}
+              title="切換點開個股 K 線圖時的預設週期（日K / 60分K），進入圖表後右上角仍可動態切換"
+              onClick={onToggleDefaultKlineInterval}
+            >
+              {defaultKlineInterval === '60m' ? '⏱️ 預設: 60分K' : '📊 預設: 日K'}
+            </button>
+          )}
+
+          {onOpenCalendar && (
+            <button
+              className="btn-action btn-calendar-action"
+              title="開啟投資事件月行事曆 (期指結算、美國總經、自選與權值股事件)"
+              onClick={onOpenCalendar}
+            >
+              📅 行事曆
+            </button>
+          )}
+
+          {onOpenNews && (
+            <button
+              className="btn-action btn-news-action"
+              title="開啟即時財經新聞 (台股大盤、重點產業、即時頭條)"
+              onClick={onOpenNews}
+            >
+              📰 財經新聞
+            </button>
+          )}
+
           <button
-            className="btn-action btn-news-action"
-            title="開啟即時財經新聞 (台股大盤、重點產業、即時頭條)"
-            onClick={onOpenNews}
+            className="btn-theme-toggle"
+            title={theme === 'dark' ? '切換日間模式' : '切換夜間模式'}
+            onClick={onToggleTheme}
           >
-            📰 財經新聞
+            {theme === 'dark' ? '☀️ 日間' : '🌙 夜間'}
           </button>
-        )}
 
-        <button
-          className="btn-theme-toggle"
-          title={theme === 'dark' ? '切換日間模式' : '切換夜間模式'}
-          onClick={onToggleTheme}
-        >
-          {theme === 'dark' ? '☀️ 日間' : '🌙 夜間'}
-        </button>
+          <button className="btn-action" onClick={onOpenCreateGroup}>
+            ➕ 新增組合
+          </button>
 
-        <button className="btn-action" onClick={onOpenCreateGroup}>
-          + 新增組合
-        </button>
-
-        <button className="btn-action" onClick={onOpenEditGroup}>
-          ✎ 編輯組合
-        </button>
+          <button className="btn-action" onClick={onOpenEditGroup}>
+            ✏️ 編輯組合
+          </button>
+        </div>
       </div>
     </header>
   );

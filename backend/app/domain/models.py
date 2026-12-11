@@ -168,7 +168,8 @@ class SmartOrderCondition(BaseModel):
     id: str
     code: str
     name: str = ""
-    quantity: int = 100  # 預填現有零股庫存 (1~999)
+    quantity: int = 100  # 預填委託數量 (張或股，1~999)
+    unit: str = "share"  # 'lot' (整股/張) | 'share' (零股/股)
     
     # 選項 1: 現價高於 N% 或 M 元
     opt1_enabled: bool = False
@@ -200,6 +201,7 @@ class SmartOrderCondition(BaseModel):
 class CreateSmartOrderRequest(BaseModel):
     code: str
     quantity: Optional[int] = 100
+    unit: str = "share"  # 'lot' | 'share'
     
     opt1_enabled: bool = False
     opt1_pct: Optional[float] = None

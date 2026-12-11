@@ -12,6 +12,7 @@ interface AssistantDrawerProps {
   wealthSummary: WealthSummary | null;
   dirtyCodes: Set<string>;
   initialOrderCode?: string;
+  onSelectStock?: (code: string) => void;
 }
 
 function calcPositionMetrics(
@@ -59,6 +60,7 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
   wealthSummary,
   dirtyCodes,
   initialOrderCode,
+  onSelectStock,
 }) => {
   // 下單頁面 (財神筆) 狀態
   const [orderAction, setOrderAction] = useState<'buy' | 'sell'>('buy');
@@ -333,7 +335,18 @@ export const AssistantDrawer: React.FC<AssistantDrawerProps> = ({
                           key={pos.code}
                           className={`sidebar-stock-card flat-card ${isDirty ? 'card-flash' : ''}`}
                         >
-                          <div className="flat-card-stock">
+                          <div
+                            className={`flat-card-stock${onSelectStock ? ' vault-stock-clickable' : ''}`}
+                            onClick={
+                              onSelectStock
+                                ? () => {
+                                    onSelectStock(pos.code);
+                                    onClose();
+                                  }
+                                : undefined
+                            }
+                            title={onSelectStock ? `點擊查看 ${pos.name || pos.code} K線圖與技術分析` : undefined}
+                          >
                             <span
                               className={`exchange-badge ${isOtc ? 'badge-otc' : 'badge-tse'}`}
                               title={isOtc ? '上櫃股票' : '上市股票'}

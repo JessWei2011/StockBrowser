@@ -166,6 +166,7 @@ class SmartOrderService:
             "code": order["code"],
             "name": stock_name or order.get("name") or order["code"],
             "quantity": int(order.get("quantity") or 100),
+            "unit": order.get("unit") or "share",
             "price": round(float(current_price), 2),
             "triggerReason": reason or "條件已達標",
             "optType": opt_type,

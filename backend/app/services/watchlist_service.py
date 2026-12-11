@@ -6,6 +6,7 @@ from backend.app.repositories.db import _LoopBoundLock
 from backend.app.settings import settings
 from backend.app.services.quote_store import quote_store
 from backend.app.services.shioaji_adapter import shioaji_adapter, is_taiwan_market_open
+from backend.app.services.tsmc_spread_service import tsmc_spread_service
 from backend.app.services.market_calendar_service import evaluate_tw_market_status, is_chart_live_window
 from backend.app.services.publisher import publisher
 
@@ -152,6 +153,7 @@ class WatchlistService:
             "wealthSummary": shioaji_adapter.get_live_wealth_summary(),
             "positions": shioaji_adapter.get_positions_detail(),
             "marketIndices": shioaji_adapter.market_indices,
+            "tsmcSpread": tsmc_spread_service.get_state(),
             "indicators": indicators,
             "serverVersion": server_ver,
             "marketCalendar": evaluate_tw_market_status(),
@@ -220,6 +222,19 @@ class WatchlistService:
         await db.remove_item_from_group(group_id, code)
         self._trigger_sync()
         await publisher.broadcast_watchlist_changed()
+
+    async def clear_dynamic_zone_if_exists(self) -> int:
+        """盤前（08:25）自動清空「動態區」群組名單，待 09:00 開盤後由監控重新納入符合條件之個股"""
+        groups = await db.get_all_groups()
+        target = next((g for g in groups if g.name == "動態區"), None)
+        if not target or not target.items:
+            return 0
+        count = len(target.items)
+        await db.sync_group_items(target.id, [])
+        self._trigger_sync()
+        await publisher.broadcast_watchlist_changed()
+        logger.info(f"Pre-open cleared {count} items from 「動態區」.")
+        return count
 
     async def reorder_items(self, group_id: str, codes: list[str]):
         await db.reorder_items(group_id, codes)

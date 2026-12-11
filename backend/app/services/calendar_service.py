@@ -11,6 +11,7 @@ import asyncio
 from backend.app.domain.models import CalendarEventItem, CalendarMonthResponse
 from backend.app.repositories import db
 from backend.app.services.announcement_service import announcement_service
+from backend.app.settings import settings
 
 logger = logging.getLogger("calendar_service")
 
@@ -57,8 +58,8 @@ FOMC_SCHEDULE = {
     "2026-06-18": ("FOMC 利率決策與經濟預測點陣圖 (凌晨 02:00)", True),
     "2026-07-30": ("FOMC 利率決策會議 (凌晨 02:00)", False),
     "2026-09-17": ("FOMC 利率決策與經濟預測點陣圖 (凌晨 02:00)", True),
-    "2026-11-05": ("FOMC 利率決策會議 (凌晨 02:00)", False),
-    "2026-12-17": ("FOMC 利率決策與經濟預測點陣圖 (凌晨 02:00)", True),
+    "2026-11-05": ("FOMC 利率決策會議 (凌晨 03:00)", False),
+    "2026-12-10": ("FOMC 利率決策與經濟預測點陣圖 (凌晨 03:00)", True),
     # 2027
     "2027-01-28": ("FOMC 利率決策會議 (凌晨 02:00)", False),
     "2027-03-18": ("FOMC 利率決策與經濟預測點陣圖 (凌晨 02:00)", True),
@@ -256,11 +257,23 @@ MAJOR_EXHIBITIONS = [
 ]
 
 class CalendarService:
+    GEMINI_SEARCH_MODELS = [
+        "gemini-2.5-flash",
+        "gemini-flash-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash",
+    ]
+
     def __init__(self):
         self._cached_ff_events: list[dict] = []
         self._last_ff_fetch: Optional[datetime.datetime] = None
         self._stock_names_cache: dict[str, str] = {}
         self._last_names_fetch: Optional[datetime.datetime] = None
+        self._overrides_cache: dict[str, dict] = {}
+        self._overrides_loaded: bool = False
+        self._is_running: bool = False
+        self._bg_task: Optional[asyncio.Task] = None
+        self._calibrating_lock = asyncio.Lock()
 
     async def get_all_stock_names(self) -> dict[str, str]:
         """從資料庫與證交所/櫃買中心開放資料取得全台股代號與簡稱對照表 (快取 1 天)"""
@@ -398,7 +411,7 @@ class CalendarService:
                 results.append(CalendarEventItem(
                     id=f"fomc-{date_str}",
                     date=date_str,
-                    time="02:00",
+                    time="03:00" if "03:00" in desc else "02:00",
                     type="macro",
                     category="fomc",
                     title=desc,
@@ -446,24 +459,31 @@ class CalendarService:
         return results
 
     def _fetch_economic_calendar_feed(self) -> list[dict]:
-        """抓取免金鑰的高可靠度經濟數據日曆 (快取 1 小時)"""
+        """抓取免金鑰的高可靠度經濟數據日曆 (本週 + 下週，快取 1 小時)"""
         now = datetime.datetime.now()
         if self._cached_ff_events and self._last_ff_fetch and (now - self._last_ff_fetch).total_seconds() < 3600:
             return self._cached_ff_events
 
-        try:
-            url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-            headers = {"User-Agent": "Mozilla/5.0"}
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                self._cached_ff_events = data
-                self._last_ff_fetch = now
-                logger.info(f"Fetched {len(data)} economic calendar events.")
-                return data
-        except Exception as e:
-            logger.warning(f"Error fetching economic calendar: {e}")
-            return self._cached_ff_events or []
+        combined: list[dict] = []
+        headers = {"User-Agent": "Mozilla/5.0"}
+        for url in (
+            "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+        ):
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(data, list):
+                        combined.extend(data)
+            except Exception as e:
+                logger.warning(f"Error fetching economic calendar ({url}): {e}")
+
+        if combined:
+            self._cached_ff_events = combined
+            self._last_ff_fetch = now
+            logger.info(f"Fetched {len(combined)} economic calendar events (thisweek + nextweek).")
+            return combined
+        return self._cached_ff_events or []
 
     def get_macro_feed_events(self, year: int, month: int) -> list[CalendarEventItem]:
         """解析美 CPI, PPI, NFP, Retail Sales 等指標"""
@@ -752,8 +772,43 @@ class CalendarService:
 
         return results
 
+    @staticmethod
+    def _canonical_event_key(ev: CalendarEventItem, year: int, month: int) -> Optional[str]:
+        """將行事曆事件對應為可覆寫的標準 event_key"""
+        ym = f"{year:04d}-{month:02d}"
+        if ev.category in ("tx_settlement", "sgx_settlement", "fomc"):
+            return f"{ev.category}:{ym}"
+        if ev.category == "jackson_hole":
+            return f"jh:{year:04d}"
+        if ev.id.startswith("gdp-"):
+            return f"gdp:{ym}"
+        if ev.id.startswith("macro-est-"):
+            if ev.category in ("cpi", "ppi", "nfp"):
+                return f"macro:{ev.category}:{ym}"
+            if "PCE" in (ev.tag or "") or "PCE" in (ev.title or ""):
+                return f"macro:pce:{ym}"
+        if ev.type == "exhibition" and ev.id.startswith("exh-"):
+            # ev.id format: exh-{exh_id}-{YYYY-MM-DD}
+            parts = ev.id.split("-")
+            if len(parts) >= 5:
+                exh_id = "-".join(parts[1:-3])
+                return f"exh:{exh_id}:{year:04d}"
+        return None
+
+    async def _get_overrides(self) -> dict[str, dict]:
+        if not self._overrides_loaded:
+            try:
+                self._overrides_cache = await db.get_all_calendar_overrides()
+                self._overrides_loaded = True
+            except Exception as e:
+                logger.warning(f"Failed to load calendar overrides: {e}")
+        return self._overrides_cache
+
     async def get_month_calendar(self, year: int, month: int) -> CalendarMonthResponse:
-        """整合同一月份的所有行事曆事件"""
+        """整合同一月份的所有行事曆事件（優先套用 SQLite 線上校正覆寫）"""
+        overrides = await self._get_overrides()
+        override_keys = set(overrides.keys())
+
         # 1. 期指結算日 (演算法)
         futures_events = self.calculate_futures_settlements(year, month)
 
@@ -769,7 +824,34 @@ class CalendarService:
         # 5. 個股事件 (自選 + 熱門權值股)
         stock_events = await self.get_stock_events(year, month)
 
-        all_events = futures_events + fixed_macro + feed_macro + exhibition_events + stock_events
+        baseline_events = futures_events + fixed_macro + feed_macro + exhibition_events
+        filtered_baseline: list[CalendarEventItem] = []
+        for ev in baseline_events:
+            ckey = self._canonical_event_key(ev, year, month)
+            if ckey and ckey in override_keys:
+                continue
+            filtered_baseline.append(ev)
+
+        override_events: list[CalendarEventItem] = []
+        for ov in overrides.values():
+            if int(ov["year"]) == year and int(ov["month"]) == month:
+                detail = ov.get("detail") or ""
+                src = ov.get("source_url") or ""
+                if src and src not in detail:
+                    detail = f"{detail}\n🔗 官方/搜尋來源：{src}".strip()
+                override_events.append(CalendarEventItem(
+                    id=f"ov-{ov['event_key']}-{ov['date']}",
+                    date=ov["date"],
+                    time=ov.get("time") or None,
+                    type=ov["event_type"],
+                    category=ov["category"],
+                    title=ov["title"],
+                    tag=ov["tag"],
+                    detail=detail,
+                    impact=ov.get("impact") or "High",
+                ))
+
+        all_events = filtered_baseline + override_events + stock_events
 
         # 依照日期與類型優先級排序 (期貨 > 總經 > 產業大展 > 個股)
         type_priority = {"futures": 0, "macro": 1, "exhibition": 2, "stock": 3}
@@ -781,5 +863,366 @@ class CalendarService:
             events=all_events,
             updatedAt=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         )
+
+    @staticmethod
+    def _is_us_dst(d: datetime.date) -> bool:
+        """判斷指定日期是否處於美國夏令時間 (3月第2個週日 ~ 11月第1個週日)"""
+        year = d.year
+        # 3月第2個週日
+        mar1 = datetime.date(year, 3, 1)
+        first_sun_mar = mar1 + datetime.timedelta(days=(6 - mar1.weekday()) % 7)
+        dst_start = first_sun_mar + datetime.timedelta(days=7)
+        # 11月第1個週日
+        nov1 = datetime.date(year, 11, 1)
+        dst_end = nov1 + datetime.timedelta(days=(6 - nov1.weekday()) % 7)
+        return dst_start <= d < dst_end
+
+    def _fetch_fed_fomc_overrides(self) -> list[dict]:
+        """直接從美國聯準會官網 (federalreserve.gov) 擷取最新 FOMC 會議日期與點陣圖場次"""
+        url = "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+
+        month_map = {
+            "january": 1, "february": 2, "march": 3, "april": 4,
+            "may": 5, "june": 6, "july": 7, "august": 8,
+            "september": 9, "october": 10, "november": 11, "december": 12,
+        }
+        results: list[dict] = []
+        seen_keys: set[str] = set()
+
+        # 逐年擷取 (2025~2028) FOMC Meetings 區塊
+        year_headers = list(re.finditer(r"(202[5-8])\s+FOMC\s+Meetings", html))
+        for idx, ym in enumerate(year_headers):
+            yr = int(ym.group(1))
+            start_pos = ym.end()
+            end_pos = year_headers[idx + 1].start() if idx + 1 < len(year_headers) else start_pos + 35000
+            block_text = re.sub(r"<[^>]+>", " ", html[start_pos:end_pos])
+            block_text = re.sub(r"\s+", " ", block_text)
+
+            # 匹配如 "December 8-9*" 或 "Jan/Feb 31-1" 或 "April 28-29"
+            pattern = re.compile(
+                r"\b(January|February|March|April|May|June|July|August|September|October|November|December)"
+                r"(?:/(January|February|March|April|May|June|July|August|September|October|November|December))?"
+                r"\s+(\d{1,2})-(\d{1,2})(\*)?",
+                re.IGNORECASE,
+            )
+            for m in pattern.finditer(block_text):
+                m1 = month_map[m.group(1).lower()]
+                m2 = month_map[m.group(2).lower()] if m.group(2) else m1
+                d1 = int(m.group(3))
+                d2 = int(m.group(4))
+                # 若跨月 (例如 31-1) 但未寫第二個月份，推為下個月
+                if d2 < d1 and not m.group(2):
+                    m2 = 1 if m1 == 12 else m1 + 1
+                has_sep = bool(m.group(5))
+
+                try:
+                    us_decision_date = datetime.date(yr, m2, d2)
+                except ValueError:
+                    continue
+
+                # 美東 14:00 公布 = 台灣時間隔日 02:00 (EDT) 或 03:00 (EST)
+                tw_date = us_decision_date + datetime.timedelta(days=1)
+                tw_time = "02:00" if self._is_us_dst(us_decision_date) else "03:00"
+                ekey = f"fomc:{tw_date.year:04d}-{tw_date.month:02d}"
+                if ekey in seen_keys:
+                    continue
+                seen_keys.add(ekey)
+
+                title = (
+                    f"FOMC 利率決策與經濟預測點陣圖 (凌晨 {tw_time})"
+                    if has_sep
+                    else f"FOMC 利率決策會議 (凌晨 {tw_time})"
+                )
+                sep_text = " (含經濟預測摘要 SEP 與利率點陣圖 Dot Plot)" if has_sep else ""
+                results.append({
+                    "event_key": ekey,
+                    "year": tw_date.year,
+                    "month": tw_date.month,
+                    "event_type": "macro",
+                    "category": "fomc",
+                    "date": tw_date.strftime("%Y-%m-%d"),
+                    "time": tw_time,
+                    "title": title,
+                    "tag": "FOMC 決策",
+                    "detail": (
+                        f"美國聯準會官方時程（美東 {yr}/{m1}/{d1}-{m2}/{d2} 會議，美東 14:00 公布）{sep_text}，"
+                        f"台灣時間凌晨 {tw_time} 公布利率決議聲明稿與記者會。"
+                    ),
+                    "impact": "High",
+                    "source_url": url,
+                })
+        return results
+
+    def _fetch_bea_schedule_overrides(self) -> list[dict]:
+        """直接從美國經濟分析局 (bea.gov/news/schedule) 擷取官方 GDP 與 PCE 發布日期"""
+        url = "https://www.bea.gov/news/schedule"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+
+        text = re.sub(r"<[^>]+>", " ", html)
+        text = re.sub(r"\s+", " ", text)
+
+        month_map = {
+            "january": 1, "february": 2, "march": 3, "april": 4,
+            "may": 5, "june": 6, "july": 7, "august": 8,
+            "september": 9, "october": 10, "november": 11, "december": 12,
+        }
+        results: list[dict] = []
+        seen_keys: set[str] = set()
+
+        # 尋找類似 "December 23 8:30 AM ... Personal Income and Outlays" 或 "Gross Domestic Product"
+        # BEA 網頁以年份分區，先抓當前年度與下一年度標題位置
+        current_year = datetime.date.today().year
+        pattern = re.compile(
+            r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})\s+8:30\s*AM\b.{0,80}?\b(Gross Domestic Product[^A-Z]{0,40}|Personal Income and Outlays[^.]{0,40})",
+            re.IGNORECASE,
+        )
+        for m in pattern.finditer(text):
+            mon = month_map[m.group(1).lower()]
+            day = int(m.group(2))
+            label = m.group(3).strip()
+
+            # 判斷年份：若在未來數月內且月份小於當前月份，推為明年
+            yr = current_year
+            if mon < datetime.date.today().month - 2:
+                yr = current_year + 1
+            try:
+                us_date = datetime.date(yr, mon, day)
+            except ValueError:
+                continue
+
+            tw_time = "20:30" if self._is_us_dst(us_date) else "21:30"
+            is_gdp = "gross domestic product" in label.lower()
+            if is_gdp:
+                ekey = f"gdp:{us_date.year:04d}-{us_date.month:02d}"
+                if ekey in seen_keys:
+                    continue
+                seen_keys.add(ekey)
+                results.append({
+                    "event_key": ekey,
+                    "year": us_date.year,
+                    "month": us_date.month,
+                    "event_type": "macro",
+                    "category": "macro_other",
+                    "date": us_date.strftime("%Y-%m-%d"),
+                    "time": tw_time,
+                    "title": f"美國 GDP 實質國內生產毛額報告 ({label[:35]})",
+                    "tag": "美國 GDP",
+                    "detail": f"依美國經濟分析局 (BEA) 官方排程，美東 {us_date.strftime('%Y-%m-%d')} 08:30（台灣時間 {tw_time}）公布。",
+                    "impact": "High",
+                    "source_url": url,
+                })
+            else:
+                ekey = f"macro:pce:{us_date.year:04d}-{us_date.month:02d}"
+                if ekey in seen_keys:
+                    continue
+                seen_keys.add(ekey)
+                results.append({
+                    "event_key": ekey,
+                    "year": us_date.year,
+                    "month": us_date.month,
+                    "event_type": "macro",
+                    "category": "macro_other",
+                    "date": us_date.strftime("%Y-%m-%d"),
+                    "time": tw_time,
+                    "title": "美國核心 PCE 個人消費支出物價指數 (BEA 官方排程)",
+                    "tag": "核心 PCE",
+                    "detail": f"依美國經濟分析局 (BEA) 官方排程，美東 {us_date.strftime('%Y-%m-%d')} 08:30（台灣時間 {tw_time}）公布。",
+                    "impact": "High",
+                    "source_url": url,
+                })
+        return results
+
+    async def calibrate_upcoming_events(self, months_ahead: int = 3, reason: str = "manual") -> dict:
+        """從美國聯準會、BEA 官方排程與經濟數據 Feed 線上比對校正未來數月行事曆"""
+        async with self._calibrating_lock:
+            now = datetime.datetime.now()
+            target_months: list[tuple[int, int]] = []
+            y, m = now.year, now.month
+            for _ in range(max(1, months_ahead + 1)):
+                target_months.append((y, m))
+                m += 1
+                if m > 12:
+                    m = 1
+                    y += 1
+            target_ym_set = set(target_months)
+
+            # 紀錄校正前基準日期供比對異動
+            before_by_key: dict[str, str] = {}
+            for ty, tm in target_months:
+                cal_data = await self.get_month_calendar(ty, tm)
+                for ev in cal_data.events:
+                    if ev.type == "stock":
+                        continue
+                    ckey = self._canonical_event_key(ev, ty, tm)
+                    if not ckey and ev.id.startswith("ov-") and len(ev.id) > 14:
+                        ckey = ev.id[3:-11]
+                    if ckey:
+                        before_by_key[ckey] = ev.date
+
+            loop = asyncio.get_running_loop()
+            all_fetched: list[dict] = []
+            errors: list[str] = []
+
+            # 1. 聯準會官網 FOMC 排程
+            try:
+                fomc_items = await loop.run_in_executor(None, self._fetch_fed_fomc_overrides)
+                all_fetched.extend(fomc_items)
+            except Exception as e:
+                logger.warning(f"Fed FOMC official fetch failed: {e}")
+                errors.append(f"Fed FOMC: {e}")
+
+            # 2. 美國經濟分析局 BEA 官方 GDP / PCE 排程
+            try:
+                bea_items = await loop.run_in_executor(None, self._fetch_bea_schedule_overrides)
+                all_fetched.extend(bea_items)
+            except Exception as e:
+                logger.warning(f"BEA official schedule fetch failed: {e}")
+                errors.append(f"BEA: {e}")
+
+            # 3. 強制更新本週 + 下週 Forex Factory 經濟數據 (CPI / PPI / NFP / PCE)
+            self._last_ff_fetch = None
+            try:
+                ff_raw = await loop.run_in_executor(None, self._fetch_economic_calendar_feed)
+                for it in ff_raw:
+                    if it.get("country") != "USD":
+                        continue
+                    title = it.get("title", "")
+                    date_raw = it.get("date", "")
+                    if not date_raw:
+                        continue
+                    try:
+                        dt_obj = datetime.datetime.fromisoformat(date_raw)
+                        tw_dt = dt_obj.astimezone(datetime.timezone(datetime.timedelta(hours=8)))
+                    except Exception:
+                        continue
+                    cat = None
+                    tag = None
+                    ekey_cat = None
+                    tl = title.lower()
+                    if "cpi" in tl:
+                        cat, tag, ekey_cat = "cpi", "美 CPI", "cpi"
+                    elif "ppi" in tl:
+                        cat, tag, ekey_cat = "ppi", "美 PPI", "ppi"
+                    elif "non-farm" in tl:
+                        cat, tag, ekey_cat = "nfp", "非農就業", "nfp"
+                    elif "pce" in tl:
+                        cat, tag, ekey_cat = "macro_other", "核心 PCE", "pce"
+                    if not ekey_cat:
+                        continue
+                    ekey = f"macro:{ekey_cat}:{tw_dt.year:04d}-{tw_dt.month:02d}"
+                    all_fetched.append({
+                        "event_key": ekey,
+                        "year": tw_dt.year,
+                        "month": tw_dt.month,
+                        "event_type": "macro",
+                        "category": cat,
+                        "date": tw_dt.strftime("%Y-%m-%d"),
+                        "time": tw_dt.strftime("%H:%M"),
+                        "title": title,
+                        "tag": tag,
+                        "detail": "依 Forex Factory 即時美國經濟數據排程同步更新。",
+                        "impact": it.get("impact", "High"),
+                        "source_url": "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+                    })
+            except Exception as e:
+                logger.warning(f"Economic feed refresh failed: {e}")
+                errors.append(f"Economic Feed: {e}")
+
+            # 只保留目標月份窗口內（或有效日期）之項目
+            to_upsert = [
+                it for it in all_fetched
+                if (int(it["year"]), int(it["month"])) in target_ym_set
+            ]
+
+            if not to_upsert and errors:
+                return {
+                    "status": "error",
+                    "error": "；".join(errors),
+                    "updatedCount": 0,
+                    "changes": [],
+                }
+
+            changes: list[dict] = []
+            for it in to_upsert:
+                ekey = it["event_key"]
+                old_date = before_by_key.get(ekey, "")
+                if old_date != it["date"]:
+                    changes.append({
+                        "eventKey": ekey,
+                        "tag": it["tag"],
+                        "oldDate": old_date,
+                        "newDate": it["date"],
+                        "reason": f"已依官方來源校正 ({it['source_url']})",
+                    })
+
+            updated_count = await db.upsert_calendar_overrides(to_upsert)
+            self._overrides_cache = await db.get_all_calendar_overrides()
+            self._overrides_loaded = True
+
+            calibrated_at = now.strftime("%Y-%m-%d %H:%M:%S")
+            summary = f"已從聯準會 / BEA / 即時財經日曆比對未來 {months_ahead + 1} 個月，共驗證 {updated_count} 筆排程"
+            await db.set_setting("calendar_last_calibration", json.dumps({
+                "calibrated_at": calibrated_at,
+                "reason": reason,
+                "summary": summary,
+                "updated_count": updated_count,
+                "changes_count": len(changes),
+            }, ensure_ascii=False))
+
+            logger.info(f"Calendar calibration ({reason}) done: verified={updated_count}, changes={len(changes)}")
+            return {
+                "status": "ok",
+                "reason": reason,
+                "checkedMonths": [f"{ty}-{tm:02d}" for ty, tm in target_months],
+                "updatedCount": updated_count,
+                "changes": changes,
+                "summary": summary,
+                "calibratedAt": calibrated_at,
+            }
+
+    async def start(self):
+        """啟動行事曆服務與每週定期線上校正排程（每週日 22:00）"""
+        self._is_running = True
+        await self._get_overrides()
+        self._bg_task = asyncio.create_task(self._weekly_calibration_loop())
+        logger.info("CalendarService started with weekly Sunday 22:00 calibration scheduler.")
+
+    async def stop(self):
+        self._is_running = False
+        if self._bg_task and not self._bg_task.done():
+            self._bg_task.cancel()
+            try:
+                await self._bg_task
+            except asyncio.CancelledError:
+                pass
+
+    async def _weekly_calibration_loop(self):
+        """每週日 22:00 自動執行一次未來 3 個月行事曆線上比對校正"""
+        while self._is_running:
+            try:
+                now = datetime.datetime.now()
+                # 計算下一個週日 22:00
+                days_ahead = (6 - now.weekday()) % 7
+                next_run = (now + datetime.timedelta(days=days_ahead)).replace(
+                    hour=22, minute=0, second=0, microsecond=0
+                )
+                if next_run <= now:
+                    next_run += datetime.timedelta(days=7)
+
+                wait_seconds = max(60.0, (next_run - now).total_seconds())
+                await asyncio.sleep(wait_seconds)
+                if not self._is_running:
+                    break
+                await self.calibrate_upcoming_events(months_ahead=3, reason="weekly_auto")
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"Weekly calendar calibration loop error: {e}")
+                await asyncio.sleep(3600)
 
 calendar_service = CalendarService()

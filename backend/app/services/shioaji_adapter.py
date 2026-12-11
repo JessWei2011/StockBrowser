@@ -502,9 +502,9 @@ class ShioajiAdapter:
         self.contracts_cache: dict[str, dict] = {}
         self.disposition_dates_cache: dict[str, dict[str, Any]] = {}
         self.market_indices: dict[str, dict[str, Any]] = {
-            "TSE": {"code": "IX0001", "name": "加權指數", "price": 0.0, "change": 0.0, "changePercent": 0.0, "reference": None, "open": None, "high": None, "low": None, "volumeText": None, "volumeAmount": None, "points": []},
-            "OTC": {"code": "IX0043", "name": "櫃買指數", "price": 0.0, "change": 0.0, "changePercent": 0.0, "reference": None, "open": None, "high": None, "low": None, "volumeText": None, "volumeAmount": None, "points": []},
-            "TXF": {"code": "WTX&", "name": "台指近（全）", "price": 0.0, "change": 0.0, "changePercent": 0.0, "reference": None, "open": None, "high": None, "low": None, "volumeText": None, "volumeAmount": None, "points": []},
+            "TSE": {"code": "IX0001", "name": "加權指數", "price": 0.0, "change": 0.0, "changePercent": 0.0, "reference": None, "open": None, "high": None, "low": None, "volumeText": None, "volumeAmount": None, "points": [], "pointTimestamps": []},
+            "OTC": {"code": "IX0043", "name": "櫃買指數", "price": 0.0, "change": 0.0, "changePercent": 0.0, "reference": None, "open": None, "high": None, "low": None, "volumeText": None, "volumeAmount": None, "points": [], "pointTimestamps": []},
+            "TXF": {"code": "WTX&", "name": "台指近（全）", "price": 0.0, "change": 0.0, "changePercent": 0.0, "reference": None, "open": None, "high": None, "low": None, "volumeText": None, "volumeAmount": None, "points": [], "pointTimestamps": []},
         }
         self.indices_dirty = False
         self.stock_positions_detail: list[dict[str, Any]] = []
@@ -621,6 +621,11 @@ class ShioajiAdapter:
                     self._known_deal_quantities.clear()
                     self._initialized_known_deals = False
                     kline_aggregator.clear_trade_date(None)
+                    try:
+                        from backend.app.services.watchlist_service import watchlist_service
+                        await watchlist_service.clear_dynamic_zone_if_exists()
+                    except Exception as _ce:
+                        logger.warning(f"Failed to clear 動態區 during 08:25 warm-up: {_ce}")
                     # 執行完整的重新登入與連線重建 (重設底層 Solace 報價連線)
                     await self.reconnect()
                     # 刷新最新合約、基準昨收與當日最新 snapshot
@@ -678,6 +683,7 @@ class ShioajiAdapter:
                 # 設定 Quote callback (個股與指數) 與 盤中零股 Tick callback 及 委託成交 callback
                 self.api.set_on_quote_stk_v1_callback(self._on_quote_callback)
                 self.api.set_on_quote_idx_v1_callback(self._on_index_quote_callback)
+                self.api.set_on_quote_fop_v1_callback(self._on_fop_quote_callback)
                 self.api.set_on_tick_stk_v1_callback(self._on_tick_callback)
                 self.api.set_session_down_callback(self._on_session_down)
                 try:
@@ -841,6 +847,7 @@ class ShioajiAdapter:
 
             self.api.set_on_quote_stk_v1_callback(self._on_quote_callback)
             self.api.set_on_quote_idx_v1_callback(self._on_index_quote_callback)
+            self.api.set_on_quote_fop_v1_callback(self._on_fop_quote_callback)
             self.api.set_on_tick_stk_v1_callback(self._on_tick_callback)
             self.api.set_session_down_callback(self._on_session_down)
             try:
@@ -854,6 +861,16 @@ class ShioajiAdapter:
             self.subscribed_codes.clear()
             self.subscribed_odd_codes.clear()
             self.subscribe_codes(codes_to_resub)
+
+            # 斷線重連後若仍在台積電期現觀察時段，重新訂閱 CDFR1 並補抓快照
+            try:
+                from backend.app.services.tsmc_spread_service import tsmc_spread_service, is_tsmc_spread_watch_window
+                tsmc_spread_service.futures_subscribed = False
+                if is_tsmc_spread_watch_window():
+                    self.refresh_tsmc_spread_snapshot(ensure_subscription=True)
+            except Exception as e:
+                logger.warning(f"Failed to resubscribe TSMC spread on reconnect: {e}")
+
             logger.info(f"Reconnected and successfully resubscribed {len(codes_to_resub)} stocks.")
             return True
         except Exception as e:
@@ -1823,12 +1840,17 @@ class ShioajiAdapter:
                     quote_dt=getattr(quote, "datetime", None),
                 )
 
-                # 即時更新當前最新點位至 points
+                # 即時更新當前最新點位至 points（並同步更新對應時間戳）
                 pts = self.market_indices[target_key].setdefault("points", [])
+                ts_list = self.market_indices[target_key].setdefault("pointTimestamps", [])
+                now_epoch = int(datetime.now(timezone(timedelta(hours=8))).timestamp())
                 if pts:
                     pts[-1] = round(close_p, 2)
+                    if len(ts_list) == len(pts):
+                        ts_list[-1] = now_epoch
                 else:
                     pts.append(round(close_p, 2))
+                    ts_list.append(now_epoch)
 
                 self.indices_dirty = True
                 self.last_quote_time = datetime.now(timezone(timedelta(hours=8))).isoformat()
@@ -1911,6 +1933,26 @@ class ShioajiAdapter:
                 source_ts=source_ts,
                 data_status="live"
             )
+            if code == "2330":
+                from backend.app.services.tsmc_spread_service import tsmc_spread_service
+                if is_sim or simtrade == 1:
+                    # 08:30~09:00 試撮期間不把試撮價當作真實成交價，僅更新昨收參考價
+                    if ref_close is not None and ref_close > 0:
+                        tsmc_spread_service.on_spot_update(
+                            prev_close=ref_close,
+                            now_dt=dt if isinstance(dt, datetime) else None,
+                        )
+                else:
+                    tsmc_spread_service.on_spot_update(
+                        price=last_price,
+                        prev_close=ref_close,
+                        open_price=open_price,
+                        high=high_price,
+                        low=low_price,
+                        bid=bid,
+                        ask=ask,
+                        now_dt=dt if isinstance(dt, datetime) else None,
+                    )
             if code in self.streaming_quote_codes:
                 kline_aggregator.on_stock_quote(
                     code=code,
@@ -3035,6 +3077,257 @@ class ShioajiAdapter:
             }
 
         raise ValueError("未指定任何修改項目 (請輸入新價格或新數量)")
+
+    def _get_tsmc_spread_contracts(self):
+        """取得台積電現貨 (2330) 與台積電期貨近月 (CDFR1) 合約物件"""
+        if not self.api:
+            return None, None
+        stock_2330 = None
+        try:
+            stock_2330 = self.api.Contracts.Stocks["2330"]
+        except Exception:
+            stock_2330 = None
+        cdf_group = getattr(getattr(self.api.Contracts, "Futures", None), "CDF", None)
+        cdf_r1 = getattr(cdf_group, "CDFR1", None) if cdf_group else None
+        if cdf_r1 is not None:
+            from backend.app.services.tsmc_spread_service import tsmc_spread_service
+            actual_code = getattr(cdf_r1, "target_code", None) or getattr(cdf_r1, "code", None)
+            tsmc_spread_service.set_futures_contract_meta(
+                code=actual_code,
+                name=getattr(cdf_r1, "name", None),
+                delivery_date=str(getattr(cdf_r1, "delivery_date", "") or "") or None,
+            )
+        return stock_2330, cdf_r1
+
+    def _on_fop_quote_callback(self, exchange, quote):
+        """期貨/選擇權 Quote v1 回呼 (處理台積電期貨 CDFR1 即時報價)"""
+        try:
+            from backend.app.services.tsmc_spread_service import tsmc_spread_service
+            q_code = getattr(quote, "code", None)
+            if not tsmc_spread_service.matches_futures_code(q_code):
+                return
+
+            dt = getattr(quote, "datetime", None)
+            if isinstance(dt, datetime):
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+            else:
+                dt = datetime.now(timezone(timedelta(hours=8)))
+
+            simtrade = safe_int(getattr(quote, "simtrade", 0)) or 0
+            if simtrade == 1 and dt.time() >= dtime(13, 25):
+                return
+
+            close_p = safe_float(getattr(quote, "close", None))
+            if close_p is not None and close_p <= 0:
+                close_p = None
+            open_p = safe_float(getattr(quote, "open", None))
+            if open_p is not None and open_p <= 0:
+                open_p = None
+            high_p = safe_float(getattr(quote, "high", None))
+            if high_p is not None and high_p <= 0:
+                high_p = None
+            low_p = safe_float(getattr(quote, "low", None))
+            if low_p is not None and low_p <= 0:
+                low_p = None
+
+            bids = getattr(quote, "bid_price", [])
+            asks = getattr(quote, "ask_price", [])
+            bid = safe_float(bids[0]) if bids and len(bids) > 0 else None
+            ask = safe_float(asks[0]) if asks and len(asks) > 0 else None
+            ref_p = safe_float(getattr(quote, "reference", None))
+
+            tsmc_spread_service.on_futures_update(
+                price=close_p,
+                prev_close=ref_p,
+                open_price=open_p,
+                high=high_p,
+                low=low_p,
+                bid=bid,
+                ask=ask,
+                now_dt=dt,
+            )
+        except Exception as e:
+            logger.debug(f"Error parsing fop quote callback: {e}")
+
+    def sync_tsmc_spread_subscription(self, enable: bool) -> bool:
+        """訂閱或退訂台積電期貨 (CDFR1) Quote 串流；日盤外自動退訂以節省流量與額度"""
+        if not self.api or not self.is_connected:
+            return False
+        from backend.app.services.tsmc_spread_service import tsmc_spread_service
+        stock_2330, cdf_r1 = self._get_tsmc_spread_contracts()
+
+        if enable:
+            if stock_2330 and "2330" not in self.subscribed_codes:
+                try:
+                    self.subscribe_codes({"2330"})
+                except Exception as e:
+                    logger.warning(f"Failed to subscribe 2330 for spread radar: {e}")
+
+            if cdf_r1 and not tsmc_spread_service.futures_subscribed:
+                try:
+                    self.api.subscribe(cdf_r1, quote_type=sj.QuoteType.Quote, version=sj.QuoteVersion.v1)
+                    tsmc_spread_service.futures_subscribed = True
+                    logger.info(f"Subscribed TSMC futures Quote: {getattr(cdf_r1, 'code', 'CDFR1')}")
+                except Exception as e:
+                    logger.warning(f"Failed to subscribe TSMC futures Quote: {e}")
+            return tsmc_spread_service.futures_subscribed
+        else:
+            if cdf_r1 and tsmc_spread_service.futures_subscribed:
+                try:
+                    self.api.unsubscribe(cdf_r1, quote_type=sj.QuoteType.Quote, version=sj.QuoteVersion.v1)
+                    tsmc_spread_service.futures_subscribed = False
+                    logger.info(f"Unsubscribed TSMC futures Quote: {getattr(cdf_r1, 'code', 'CDFR1')}")
+                except Exception as e:
+                    logger.warning(f"Failed to unsubscribe TSMC futures Quote: {e}")
+            return False
+
+    def refresh_tsmc_spread_snapshot(self, ensure_subscription: bool = False) -> None:
+        """抓取台積電現貨 (2330) 與台積電期貨 (CDFR1) 最新快照"""
+        if not self.api or not self.is_connected:
+            return
+        from backend.app.services.tsmc_spread_service import tsmc_spread_service
+        stock_2330, cdf_r1 = self._get_tsmc_spread_contracts()
+        targets = [c for c in (stock_2330, cdf_r1) if c is not None]
+        if not targets:
+            return
+
+        try:
+            snaps = self.api.snapshots(targets)
+            now_dt = datetime.now(timezone(timedelta(hours=8)))
+            for s in snaps:
+                s_code = str(getattr(s, "code", "") or "")
+                close_p = safe_float(getattr(s, "close", None))
+                ref_p = safe_float(getattr(s, "reference", None))
+                open_p = safe_float(getattr(s, "open", None))
+                high_p = safe_float(getattr(s, "high", None))
+                low_p = safe_float(getattr(s, "low", None))
+                bid = safe_float(getattr(s, "buy_price", None))
+                ask = safe_float(getattr(s, "sell_price", None))
+
+                if s_code == "2330":
+                    contract_ref = safe_float(getattr(stock_2330, "reference", None)) if stock_2330 else None
+                    eff_ref = ref_p if (ref_p and ref_p > 0) else contract_ref
+                    tsmc_spread_service.on_spot_update(
+                        price=close_p,
+                        prev_close=eff_ref,
+                        open_price=open_p,
+                        high=high_p,
+                        low=low_p,
+                        bid=bid,
+                        ask=ask,
+                        now_dt=now_dt,
+                    )
+                elif tsmc_spread_service.matches_futures_code(s_code):
+                    contract_ref = safe_float(getattr(cdf_r1, "reference", None)) if cdf_r1 else None
+                    eff_ref = ref_p if (ref_p and ref_p > 0) else contract_ref
+                    tsmc_spread_service.on_futures_update(
+                        price=close_p,
+                        prev_close=eff_ref,
+                        open_price=open_p,
+                        high=high_p,
+                        low=low_p,
+                        bid=bid,
+                        ask=ask,
+                        now_dt=now_dt,
+                    )
+        except Exception as e:
+            logger.warning(f"Failed to snapshot TSMC spread contracts: {e}")
+
+        if tsmc_spread_service.needs_day_backfill():
+            self.backfill_tsmc_day_kbars(stock_2330, cdf_r1)
+
+        if ensure_subscription:
+            self.sync_tsmc_spread_subscription(True)
+
+    def backfill_tsmc_day_kbars(self, stock_2330=None, cdf_r1=None) -> None:
+        """回補最近一個交易日 (09:00~13:30) 台積電現貨與期貨 1 分 K 對齊序列"""
+        if not self.api or not self.is_connected:
+            return
+        if stock_2330 is None or cdf_r1 is None:
+            stock_2330, cdf_r1 = self._get_tsmc_spread_contracts()
+        if stock_2330 is None or cdf_r1 is None:
+            return
+
+        from backend.app.services.tsmc_spread_service import tsmc_spread_service, TW_TZ
+        now_dt = datetime.now(TW_TZ)
+
+        try:
+            # 往前找最近有日盤 2330 成交的交易日（最多 6 天）
+            target_date_str = None
+            kb_spot = None
+            for offset in range(6):
+                cand_dt = now_dt - timedelta(days=offset)
+                if cand_dt.weekday() >= 5:
+                    continue
+                d_str = cand_dt.strftime("%Y-%m-%d")
+                res_s = self.api.kbars(stock_2330, start=d_str, end=d_str)
+                ts_s = getattr(res_s, "ts", None) or []
+                if len(ts_s) > 0:
+                    target_date_str = d_str
+                    kb_spot = res_s
+                    break
+
+            if not target_date_str or kb_spot is None:
+                return
+
+            kb_fut = self.api.kbars(cdf_r1, start=target_date_str, end=target_date_str)
+
+            # 解析現貨 1 分 K (Shioaji ts 以 UTC 表示台灣當地時間)
+            spot_by_min: dict[str, tuple[int, float]] = {}
+            s_ts = getattr(kb_spot, "ts", [])
+            s_close = getattr(kb_spot, "Close", [])
+            for i, ts_ns in enumerate(s_ts):
+                dt_bar = datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).replace(tzinfo=TW_TZ)
+                t_bar = dt_bar.time()
+                if dtime(9, 0) <= t_bar <= dtime(13, 30):
+                    c_val = safe_float(s_close[i]) if i < len(s_close) else None
+                    if c_val and c_val > 0:
+                        hhmm = dt_bar.strftime("%H:%M")
+                        spot_by_min[hhmm] = (int(dt_bar.timestamp()), round(c_val, 2))
+
+            if not spot_by_min:
+                return
+
+            # 解析期貨 1 分 K (含 08:45~13:30 以便前值對齊)
+            fut_by_min: dict[str, float] = {}
+            f_ts = getattr(kb_fut, "ts", [])
+            f_close = getattr(kb_fut, "Close", [])
+            for i, ts_ns in enumerate(f_ts):
+                dt_bar = datetime.fromtimestamp(ts_ns / 1e9, tz=timezone.utc).replace(tzinfo=TW_TZ)
+                if dt_bar.strftime("%Y-%m-%d") != target_date_str:
+                    continue
+                t_bar = dt_bar.time()
+                if dtime(8, 45) <= t_bar <= dtime(13, 30):
+                    c_val = safe_float(f_close[i]) if i < len(f_close) else None
+                    if c_val and c_val > 0:
+                        fut_by_min[dt_bar.strftime("%H:%M")] = round(c_val, 2)
+
+            points: list[dict[str, Any]] = []
+            last_fut: Optional[float] = None
+            # 先取 08:45~08:59 最後一筆期貨價當作 09:00 初始基準
+            for hhmm in sorted(k for k in fut_by_min.keys() if k < "09:00"):
+                last_fut = fut_by_min[hhmm]
+
+            for hhmm in sorted(spot_by_min.keys()):
+                ep, sp = spot_by_min[hhmm]
+                if hhmm in fut_by_min:
+                    last_fut = fut_by_min[hhmm]
+                if last_fut is None:
+                    continue
+                points.append({
+                    "ts": ep,
+                    "time": f"{hhmm}:00",
+                    "spot": sp,
+                    "futures": last_fut,
+                    "spread": round(last_fut - sp, 2),
+                })
+
+            if points:
+                tsmc_spread_service.apply_backfilled_series(points, now_dt.strftime("%Y-%m-%d"))
+                logger.info(f"Backfilled {len(points)} TSMC day-session 1m spread points for {target_date_str}.")
+        except Exception as e:
+            logger.warning(f"Failed to backfill TSMC day kbars: {e}")
 
 shioaji_adapter = ShioajiAdapter()
 

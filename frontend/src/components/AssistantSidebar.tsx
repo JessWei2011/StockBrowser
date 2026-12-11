@@ -5,7 +5,9 @@ import { submitOrder, fetchOrders, cancelOrder, updateOrder, clearOrders, setAct
 import { getStoredVaultPassword } from './VaultPasswordModal';
 import { BalanceTab } from './BalanceTab';
 import { SmartOrderTab } from './SmartOrderTab';
-import { calculateLimitUp, calculateLimitDown } from '../utils/limitPriceUtils';
+import { StockCodeCombobox } from './StockCodeCombobox';
+import { calculateLimitUp, calculateLimitDown, getTwseTickSize, stepTwsePrice, formatTwseTick } from '../utils/limitPriceUtils';
+import { calcPositionMetrics } from '../utils/positionMetrics';
 
 interface AssistantSidebarProps {
   isOpen: boolean;
@@ -22,6 +24,10 @@ interface AssistantSidebarProps {
     unit?: 'lot' | 'share';
     price?: number;
     qty?: number;
+    clearQty?: boolean;
+    useRealtimePrice?: boolean;
+    focusForm?: boolean;
+    focusOrders?: boolean;
     autoPromptConfirm?: boolean;
   };
   onOrderTargetCodeChange?: (code: string) => void;
@@ -29,41 +35,9 @@ interface AssistantSidebarProps {
   orderedCodes?: string[];
   onRefreshPositions?: () => Promise<void> | void;
   onReorderPositions?: (codes: string[]) => Promise<void> | void;
-}
-
-function calcPositionMetrics(
-  code: string,
-  currPrice: number,
-  qty: number,
-  costPrice: number,
-  initialLast?: number,
-  initialPnl?: number
-): { pnl: number; roi: number; netMarketVal: number } {
-  const cost = costPrice * qty;
-  if (
-    initialPnl !== undefined &&
-    initialLast !== undefined &&
-    initialLast > 0 &&
-    Math.abs(currPrice - initialLast) < 0.0001
-  ) {
-    const pnl = initialPnl;
-    const roi = cost > 0 ? (pnl / cost) * 100 : 0;
-    return { pnl, roi, netMarketVal: cost + pnl };
-  }
-
-  const grossMv = currPrice * qty;
-  let taxRate = 0.003;
-  if (code.includes('B')) {
-    taxRate = 0;
-  } else if (code.startsWith('00')) {
-    taxRate = 0.001;
-  }
-  const tax = Math.floor(grossMv * taxRate);
-  const fee = Math.max(1, Math.floor(grossMv * 0.001425));
-  const netMarketVal = grossMv - tax - fee;
-  const pnl = netMarketVal - cost;
-  const roi = cost > 0 ? (pnl / cost) * 100 : 0;
-  return { pnl, roi, netMarketVal };
+  quickTrackedVaultCodes?: Set<string>;
+  onToggleQuickTrack?: (code: string, name?: string, exchange?: string, mode?: 'quote' | 'vault') => void;
+  onSelectStock?: (code: string) => void;
 }
 
 export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
@@ -82,6 +56,9 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
   orderedCodes = [],
   onRefreshPositions,
   onReorderPositions,
+  quickTrackedVaultCodes,
+  onToggleQuickTrack,
+  onSelectStock,
 }) => {
   const [isRefreshingPositions, setIsRefreshingPositions] = useState(false);
   // 財神庫排序模式：'custom' (依照自選排序，預設) 或 'pnl' (依損益金額排序)
@@ -232,22 +209,52 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
     }
   }, [initialOrderCode, quotes]);
 
-  // 處理外部 Deep Link (例如 Discord 點擊直接帶入參數與自動觸發確認卡片)
+  // 處理外部 Deep Link 與全域快捷鍵帶入參數 (僅在 initialOrderParams 變更時觸發，避免 quotes 更新時覆蓋使用者輸入)
   useEffect(() => {
     if (initialOrderParams) {
       if (initialOrderParams.action) setOrderAction(initialOrderParams.action);
-      if (initialOrderParams.unit) setOrderUnit(initialOrderParams.unit);
-      if (initialOrderParams.price && initialOrderParams.price > 0) {
+      if (initialOrderParams.unit) {
+        setOrderUnit(initialOrderParams.unit);
+        setAfterHoursLot(initialOrderParams.unit === 'lot' ? 'Fixing' : 'Odd');
+      }
+      if (initialOrderParams.useRealtimePrice) {
+        const q = quotes[stockCode];
+        const rtPrice =
+          initialOrderParams.unit === 'share'
+            ? (q?.oddLotLast && q.oddLotLast > 0
+                ? q.oddLotLast
+                : q?.last && q.last > 0
+                  ? q.last
+                  : q?.previousClose && q.previousClose > 0
+                    ? q.previousClose
+                    : 0)
+            : (q?.last && q.last > 0
+                ? q.last
+                : q?.previousClose && q.previousClose > 0
+                  ? q.previousClose
+                  : 0);
+        setOrderPrice(rtPrice > 0 ? rtPrice.toFixed(2) : '');
+      } else if (initialOrderParams.price && initialOrderParams.price > 0) {
         setOrderPrice(initialOrderParams.price.toFixed(2));
       }
-      if (initialOrderParams.qty && initialOrderParams.qty > 0) {
+      if (initialOrderParams.clearQty) {
+        setOrderQty('');
+      } else if (initialOrderParams.qty && initialOrderParams.qty > 0) {
         setOrderQty(initialOrderParams.qty);
+      }
+      if (initialOrderParams.focusForm) {
+        setOrderSubTab('form');
+      }
+      if (initialOrderParams.focusOrders) {
+        setOrderSubTab('orders');
+        loadOrders();
       }
       if (initialOrderParams.autoPromptConfirm) {
         setOrderSubTab('form');
         setIsConfirmModalOpen(true);
       }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialOrderParams]);
 
   // 當選定個股時，若尚未輸入價格則帶入現價或昨收；若為盤後定價則鎖定為收盤價
@@ -341,39 +348,6 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
     const pnlB = calcPositionMetrics(b.code, priceB, b.quantity, b.costPrice, b.initialLast, b.initialPnl).pnl;
     return pnlB - pnlA;
   });
-
-  // 向上或向下移動持股位置 (與財神簿自訂排序雙向同步)
-  const handleMovePosition = async (index: number, delta: number) => {
-    const targetIdx = index + delta;
-    if (targetIdx < 0 || targetIdx >= sortedPositions.length) return;
-
-    const currentCodes = sortedPositions.map((p) => p.code);
-    const newDisplayCodes = [...currentCodes];
-    const temp = newDisplayCodes[index];
-    newDisplayCodes[index] = newDisplayCodes[targetIdx];
-    newDisplayCodes[targetIdx] = temp;
-
-    // 將可見順序整合回完整的 orderedCodes
-    const displaySet = new Set(newDisplayCodes);
-    const fullNewCodes: string[] = [];
-    let dIdx = 0;
-    for (const c of orderedCodes) {
-      if (displaySet.has(c)) {
-        fullNewCodes.push(newDisplayCodes[dIdx++]);
-      } else {
-        fullNewCodes.push(c);
-      }
-    }
-    for (const c of newDisplayCodes) {
-      if (!fullNewCodes.includes(c)) {
-        fullNewCodes.push(c);
-      }
-    }
-
-    if (onReorderPositions) {
-      await onReorderPositions(fullNewCodes);
-    }
-  };
 
   const handleDragStart = (e: React.DragEvent, index: number) => {
     if (vaultSortMode !== 'custom') return;
@@ -846,7 +820,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                     <span className="vault-sort-title">
                       持股列表
                       {vaultSortMode === 'custom' && (
-                        <span className="vault-sort-subhint">（可按 ↑ / ↓ 自由排序）</span>
+                        <span className="vault-sort-subhint">（可按住 ⠿ 拖曳排序）</span>
                       )}
                     </span>
                     <div className="vault-sort-btn-group">
@@ -862,7 +836,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                         type="button"
                         className={`vault-sort-pill ${vaultSortMode === 'custom' ? 'active' : ''}`}
                         onClick={() => setVaultSortMode('custom')}
-                        title="自訂排序 (可按 ↑ / ↓ 或拖曳調整，並與財神簿即時同步)"
+                        title="自訂排序 (可按住 ⠿ 拖曳調整，並與財神簿即時同步)"
                       >
                         📌 自訂排序
                       </button>
@@ -896,7 +870,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                   </div>
 
                   <div className="sidebar-vault-col-header">
-                    {vaultSortMode === 'custom' && <span className="col-h-reorder">排序</span>}
+                    <span className="col-h-reorder">追蹤</span>
                     <span className="col-h-stock">商品</span>
                     <span className="col-h-pnl">損益試算</span>
                     <span className="col-h-roi">報酬率</span>
@@ -944,37 +918,74 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                         onDrop={(e) => handleDrop(e, idx)}
                       >
                         <div className="vault-card-row-main">
-                          {vaultSortMode === 'custom' && (
-                            <div className="sidebar-reorder-controls" onClick={(e) => e.stopPropagation()}>
+                          <div className="sidebar-reorder-controls" onClick={(e) => e.stopPropagation()}>
+                            {vaultSortMode === 'custom' && (
                               <span className="drag-handle sidebar-drag-handle" title="按住拖曳排序">⠿</span>
-                              <button
-                                type="button"
-                                className="btn-order-arrow btn-sidebar-arrow"
-                                title="往上移"
-                                disabled={idx === 0}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleMovePosition(idx, -1);
-                                }}
+                            )}
+                            <button
+                              type="button"
+                              className={`btn-quick-track ${quickTrackedVaultCodes?.has(pos.code) ? 'tracked' : ''}`}
+                              title={
+                                quickTrackedVaultCodes?.has(pos.code)
+                                  ? '從最上方快速追蹤區移除此金庫損益'
+                                  : '加入最上方快速追蹤區 (顯示損益試算與報酬率)'
+                              }
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleQuickTrack?.(
+                                  pos.code,
+                                  pos.name || q?.name,
+                                  pos.exchange || q?.exchange,
+                                  'vault'
+                                );
+                              }}
+                            >
+                              <svg
+                                width="12"
+                                height="12"
+                                viewBox="0 0 24 24"
+                                fill={quickTrackedVaultCodes?.has(pos.code) ? '#ef4444' : 'none'}
+                                stroke="#ef4444"
+                                strokeWidth="2.2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
                               >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                className="btn-order-arrow btn-sidebar-arrow"
-                                title="往下移"
-                                disabled={idx === sortedPositions.length - 1}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleMovePosition(idx, 1);
-                                }}
-                              >
-                                ↓
-                              </button>
-                            </div>
-                          )}
+                                <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
+                                <line
+                                  x1="12"
+                                  y1="9"
+                                  x2="12"
+                                  y2="13"
+                                  stroke={quickTrackedVaultCodes?.has(pos.code) ? '#ffffff' : '#ef4444'}
+                                  strokeWidth="2.5"
+                                />
+                                <line
+                                  x1="12"
+                                  y1="17"
+                                  x2="12.01"
+                                  y2="17"
+                                  stroke={quickTrackedVaultCodes?.has(pos.code) ? '#ffffff' : '#ef4444'}
+                                  strokeWidth="2.5"
+                                />
+                              </svg>
+                            </button>
+                          </div>
 
-                          <div className="flat-card-stock">
+                          <div
+                            className={`flat-card-stock${onSelectStock ? ' vault-stock-clickable' : ''}`}
+                            onClick={
+                              onSelectStock
+                                ? (e) => {
+                                    e.stopPropagation();
+                                    onSelectStock(pos.code);
+                                    if (window.innerWidth <= 768) {
+                                      onClose();
+                                    }
+                                  }
+                                : undefined
+                            }
+                            title={onSelectStock ? `點擊查看 ${pos.name || pos.code} K線圖與技術分析` : undefined}
+                          >
                             <span
                               className={`exchange-badge ${isOtc ? 'badge-otc' : 'badge-tse'}`}
                               title={isOtc ? '上櫃股票' : '上市股票'}
@@ -1040,7 +1051,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
               </div>
             )}
 
-            {/* 財神筆子分頁切換列：下單委託 vs 智慧條件單 vs 今日交易單 */}
+            {/* 財神筆子分頁切換列：快速下單 vs 今日交易單 vs 智慧預約單 */}
             <div className="order-subnav-bar">
               <button
                 type="button"
@@ -1048,13 +1059,6 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                 onClick={() => setOrderSubTab('form')}
               >
                 <span>✍️ 快速下單</span>
-              </button>
-              <button
-                type="button"
-                className={`subnav-btn ${orderSubTab === 'smart' ? 'active' : ''}`}
-                onClick={() => setOrderSubTab('smart')}
-              >
-                <span>🛡️ 智慧預約單</span>
               </button>
               <button
                 type="button"
@@ -1068,6 +1072,13 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                 {activeOrdersCount > 0 && (
                   <span className="subnav-badge pulse">{activeOrdersCount}</span>
                 )}
+              </button>
+              <button
+                type="button"
+                className={`subnav-btn ${orderSubTab === 'smart' ? 'active' : ''}`}
+                onClick={() => setOrderSubTab('smart')}
+              >
+                <span>🛡️ 智慧預約單</span>
               </button>
             </div>
 
@@ -1136,16 +1147,21 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                   )}
                 </div>
                 <div className="order-stock-picker">
-                  <input
-                    type="text"
-                    className="form-input"
-                    placeholder="輸入股號 (例: 2330)"
+                  <StockCodeCombobox
                     value={stockCode}
-                    onChange={(e) => {
-                      const val = e.target.value.toUpperCase();
+                    onChange={(val) => {
                       setStockCode(val);
                       onOrderTargetCodeChange?.(val);
                     }}
+                    onSelectHolding={(pos) => {
+                      const q = quotes[pos.code];
+                      if (q && q.last && q.last > 0) {
+                        setOrderPrice(q.last.toFixed(2));
+                      }
+                    }}
+                    positions={positions}
+                    quotes={quotes}
+                    placeholder="輸入股號 (例: 2330) 或點右側選擇持股"
                   />
 
                   {/* 標的專屬即時動態資訊列：現價、零股價、漲跌幅同一行呈現，符合台股紅綠色彩 */}
@@ -1333,45 +1349,56 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                   )}
                 </div>
                 <div className="order-price-control">
-                  <input
-                    type="number"
-                    step="0.05"
-                    className={`form-input ${orderSession === 'after_hours' && afterHoursLot === 'Fixing' ? 'input-price-fixed' : ''}`}
-                    placeholder={
-                      orderSession === 'after_hours' && afterHoursLot === 'Fixing'
-                        ? `定盤價 NT$ ${closingPriceVal > 0 ? closingPriceVal.toFixed(2) : '--'}`
-                        : effectivePriceType === 'market'
-                        ? '市價委託'
-                        : '輸入價格'
-                    }
-                    disabled={effectivePriceType === 'market' || (orderSession === 'after_hours' && afterHoursLot === 'Fixing')}
-                    value={effectivePrice}
-                    onChange={(e) => setOrderPrice(e.target.value)}
-                  />
-                  {effectivePriceType === 'limit' && !(orderSession === 'after_hours' && afterHoursLot === 'Fixing') && (
-                    <div className="price-steppers">
-                      <button
-                        type="button"
-                        className="btn-step"
-                        onClick={() => {
-                          const cur = parseFloat(orderPrice) || (lastPrice || 0);
-                          setOrderPrice((cur - 0.5 > 0 ? (cur - 0.5).toFixed(2) : '0'));
-                        }}
-                      >
-                        -0.5
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-step"
-                        onClick={() => {
-                          const cur = parseFloat(orderPrice) || (lastPrice || 0);
-                          setOrderPrice((cur + 0.5).toFixed(2));
-                        }}
-                      >
-                        +0.5
-                      </button>
-                    </div>
-                  )}
+                  {(() => {
+                    const refPrice = parseFloat(orderPrice) || (lastPrice || 0);
+                    const upTick = refPrice > 0 ? getTwseTickSize(refPrice) : 0.5;
+                    const downTick = refPrice > 0 ? getTwseTickSize(Math.max(0.01, refPrice - 1e-4)) : 0.5;
+                    return (
+                      <>
+                        <input
+                          type="number"
+                          step={upTick}
+                          className={`form-input ${orderSession === 'after_hours' && afterHoursLot === 'Fixing' ? 'input-price-fixed' : ''}`}
+                          placeholder={
+                            orderSession === 'after_hours' && afterHoursLot === 'Fixing'
+                              ? `定盤價 NT$ ${closingPriceVal > 0 ? closingPriceVal.toFixed(2) : '--'}`
+                              : effectivePriceType === 'market'
+                              ? '市價委託'
+                              : '輸入價格'
+                          }
+                          disabled={effectivePriceType === 'market' || (orderSession === 'after_hours' && afterHoursLot === 'Fixing')}
+                          value={effectivePrice}
+                          onChange={(e) => setOrderPrice(e.target.value)}
+                        />
+                        {effectivePriceType === 'limit' && !(orderSession === 'after_hours' && afterHoursLot === 'Fixing') && (
+                          <div className="price-steppers">
+                            <button
+                              type="button"
+                              className="btn-step"
+                              title={`依台股升降單位減一檔 (-${formatTwseTick(downTick)})`}
+                              onClick={() => {
+                                const cur = parseFloat(orderPrice) || (lastPrice || 0);
+                                setOrderPrice(stepTwsePrice(cur, -1).toFixed(2));
+                              }}
+                            >
+                              -{formatTwseTick(downTick)}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-step"
+                              title={`依台股升降單位加一檔 (+${formatTwseTick(upTick)})`}
+                              onClick={() => {
+                                const cur = parseFloat(orderPrice) || (lastPrice || 0);
+                                setOrderPrice(stepTwsePrice(cur, 1).toFixed(2));
+                              }}
+                            >
+                              +{formatTwseTick(upTick)}
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
                 {/* 價格快捷鍵 */}
                 {effectivePriceType === 'limit' && !(orderSession === 'after_hours' && afterHoursLot === 'Fixing') && (
@@ -1921,8 +1948,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                           className="btn-step"
                           onClick={() => {
                             const curr = parseFloat(newPriceInput) || editingPriceOrder.price;
-                            const step = curr < 10 ? 0.01 : curr < 50 ? 0.05 : curr < 100 ? 0.1 : curr < 500 ? 0.5 : 1.0;
-                            setNewPriceInput(Math.max(0.01, curr - step).toFixed(2));
+                            setNewPriceInput(stepTwsePrice(curr, -1).toFixed(2));
                           }}
                         >
                           -
@@ -1939,8 +1965,7 @@ export const AssistantSidebar: React.FC<AssistantSidebarProps> = ({
                           className="btn-step"
                           onClick={() => {
                             const curr = parseFloat(newPriceInput) || editingPriceOrder.price;
-                            const step = curr < 10 ? 0.01 : curr < 50 ? 0.05 : curr < 100 ? 0.1 : curr < 500 ? 0.5 : 1.0;
-                            setNewPriceInput((curr + step).toFixed(2));
+                            setNewPriceInput(stepTwsePrice(curr, 1).toFixed(2));
                           }}
                         >
                           +

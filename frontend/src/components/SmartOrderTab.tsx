@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import type { StockPosition, QuoteState, SmartOrderCondition } from '../types';
 import { fetchSmartOrders, createSmartOrder, cancelSmartOrder, resumeSmartOrder, deleteSmartOrder } from '../services/api';
+import { StockCodeCombobox } from './StockCodeCombobox';
 
 interface SmartOrderTabProps {
   positions: StockPosition[];
@@ -13,11 +14,23 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
   quotes,
   initialCode,
 }) => {
-  // 1. 股號與預填零股庫存
+  // 1. 股號與預填委託數量（支援整股/張、零股/股）
+  const resolveHoldingQtyUnit = (pos?: StockPosition): { unit: 'lot' | 'share'; qty: number } => {
+    if (!pos || pos.quantity <= 0) return { unit: 'share', qty: 100 };
+    if (pos.quantity >= 1000) {
+      return { unit: 'lot', qty: Math.min(999, Math.floor(pos.quantity / 1000)) };
+    }
+    return { unit: 'share', qty: Math.min(999, Math.round(pos.quantity)) };
+  };
+
   const [stockCode, setStockCode] = useState(initialCode || (positions[0]?.code || '2330'));
+  const [unit, setUnit] = useState<'lot' | 'share'>(() => {
+    const pos = positions.find((p) => p.code === (initialCode || positions[0]?.code));
+    return resolveHoldingQtyUnit(pos).unit;
+  });
   const [quantity, setQuantity] = useState<number>(() => {
     const pos = positions.find((p) => p.code === (initialCode || positions[0]?.code));
-    return pos ? Math.min(999, Math.round(pos.quantity)) : 100;
+    return resolveHoldingQtyUnit(pos).qty;
   });
 
   // 取得基準價（昨收或現價，用於雙向換算 % 與 元）
@@ -27,23 +40,13 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
     ? currentQuote.previousClose
     : ((currentQuote?.last && currentQuote.last > 0) ? currentQuote.last : 100);
 
-  // 選項 1: 現價高於 N% 或 M 元
-  const [opt1Enabled, setOpt1Enabled] = useState(false);
-  const [opt1Pct, setOpt1Pct] = useState<string>('5.0');
-  const [opt1Price, setOpt1Price] = useState<string>('');
-
-  // 選項 2: 現價低於 N% 或 M 元
-  const [opt2Enabled, setOpt2Enabled] = useState(false);
-  const [opt2Pct, setOpt2Pct] = useState<string>('-3.0');
-  const [opt2Price, setOpt2Price] = useState<string>('');
-
-  // 選項 3: 現價高於 N% 或 M 元，啟動高點獲利條件判斷，衝高回落 X% 發出通知
+  // 選項 1 (後端 opt3): 現價高於 N% 或 M 元，啟動高點獲利條件判斷，衝高回落 X% 發出通知
   const [opt3Enabled, setOpt3Enabled] = useState(false);
   const [opt3Pct, setOpt3Pct] = useState<string>('6.0');
   const [opt3Price, setOpt3Price] = useState<string>('');
   const [opt3TrailingPct, setOpt3TrailingPct] = useState<string>('0.5');
 
-  // 選項 4: 現價跌破均線（5MA、10MA、20MA）發出通知
+  // 選項 2 (後端 opt4): 現價跌破均線（5MA、10MA、20MA）發出通知
   const [opt4Enabled, setOpt4Enabled] = useState(false);
   const [opt4MaType, setOpt4MaType] = useState<'5MA' | '10MA' | '20MA'>('5MA');
 
@@ -53,63 +56,37 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
-  // 當股票切換或基準價更新時，預設填入換算金額
+  // 當股票切換或基準價更新時，預設填入換算金額與庫存張/股數
   useEffect(() => {
     if (initialCode) {
       setStockCode(initialCode);
       const pos = positions.find((p) => p.code === initialCode);
       if (pos && pos.quantity > 0) {
-        setQuantity(Math.min(999, Math.round(pos.quantity)));
+        const resolved = resolveHoldingQtyUnit(pos);
+        setUnit(resolved.unit);
+        setQuantity(resolved.qty);
       }
     }
   }, [initialCode, positions]);
 
+  const handleSelectHolding = (pos: StockPosition) => {
+    if (pos.quantity > 0) {
+      const resolved = resolveHoldingQtyUnit(pos);
+      setUnit(resolved.unit);
+      setQuantity(resolved.qty);
+    }
+  };
+
   // 當選定商品或基準價更新時，若價格未手動調整過，自動計算雙向對應價格
   useEffect(() => {
     if (basePrice > 0) {
-      // opt1: +5%
-      const p1 = basePrice * (1 + (parseFloat(opt1Pct) || 5) / 100);
-      setOpt1Price(p1.toFixed(2));
-      // opt2: -3%
-      const p2 = basePrice * (1 + (parseFloat(opt2Pct) || -3) / 100);
-      setOpt2Price(p2.toFixed(2));
-      // opt3: +6%
+      // 衝高回落啟動價: +6%
       const p3 = basePrice * (1 + (parseFloat(opt3Pct) || 6) / 100);
       setOpt3Price(p3.toFixed(2));
     }
   }, [stockCode, basePrice]);
 
   // 雙向連動處理：輸入 % 自動算元；輸入元自動算 %
-  const handleOpt1PctChange = (val: string) => {
-    setOpt1Pct(val);
-    const num = parseFloat(val);
-    if (!isNaN(num) && basePrice > 0) {
-      setOpt1Price((basePrice * (1 + num / 100)).toFixed(2));
-    }
-  };
-  const handleOpt1PriceChange = (val: string) => {
-    setOpt1Price(val);
-    const num = parseFloat(val);
-    if (!isNaN(num) && basePrice > 0) {
-      setOpt1Pct((((num - basePrice) / basePrice) * 100).toFixed(2));
-    }
-  };
-
-  const handleOpt2PctChange = (val: string) => {
-    setOpt2Pct(val);
-    const num = parseFloat(val);
-    if (!isNaN(num) && basePrice > 0) {
-      setOpt2Price((basePrice * (1 + num / 100)).toFixed(2));
-    }
-  };
-  const handleOpt2PriceChange = (val: string) => {
-    setOpt2Price(val);
-    const num = parseFloat(val);
-    if (!isNaN(num) && basePrice > 0) {
-      setOpt2Pct((((num - basePrice) / basePrice) * 100).toFixed(2));
-    }
-  };
-
   const handleOpt3PctChange = (val: string) => {
     setOpt3Pct(val);
     const num = parseFloat(val);
@@ -154,8 +131,8 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
       return;
     }
 
-    if (!opt1Enabled && !opt2Enabled && !opt3Enabled && !opt4Enabled) {
-      setMessage({ type: 'error', text: '請至少開啟一個通知選項（4個選項目前皆關閉）' });
+    if (!opt3Enabled && !opt4Enabled) {
+      setMessage({ type: 'error', text: '請至少開啟一個通知選項（2個選項目前皆關閉）' });
       return;
     }
 
@@ -164,20 +141,12 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
       (o) => o.code === cleanCode && o.status === 'PENDING'
     );
     for (const o of activeOrdersForStock) {
-      if (opt1Enabled && o.opt1_enabled) {
-        setMessage({ type: 'error', text: `【${cleanCode}】已開啟過「選項 1（現價高於）」盯盤中！同選項不可重複建立。` });
-        return;
-      }
-      if (opt2Enabled && o.opt2_enabled) {
-        setMessage({ type: 'error', text: `【${cleanCode}】已開啟過「選項 2（現價低於）」盯盤中！同選項不可重複建立。` });
-        return;
-      }
       if (opt3Enabled && o.opt3_enabled) {
-        setMessage({ type: 'error', text: `【${cleanCode}】已開啟過「選項 3（衝高回落）」盯盤中！同選項不可重複建立。` });
+        setMessage({ type: 'error', text: `【${cleanCode}】已開啟過「選項 1（衝高回落）」盯盤中！同選項不可重複建立。` });
         return;
       }
       if (opt4Enabled && o.opt4_enabled) {
-        setMessage({ type: 'error', text: `【${cleanCode}】已開啟過「選項 4（跌破均線）」盯盤中！同選項不可重複建立。` });
+        setMessage({ type: 'error', text: `【${cleanCode}】已開啟過「選項 2（跌破均線）」盯盤中！同選項不可重複建立。` });
         return;
       }
     }
@@ -187,13 +156,14 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
       setMessage(null);
       await createSmartOrder({
         code: cleanCode,
-        quantity: quantity || 100,
-        opt1_enabled: opt1Enabled,
-        opt1_pct: opt1Enabled ? parseFloat(opt1Pct) : null,
-        opt1_price: opt1Enabled ? parseFloat(opt1Price) : null,
-        opt2_enabled: opt2Enabled,
-        opt2_pct: opt2Enabled ? parseFloat(opt2Pct) : null,
-        opt2_price: opt2Enabled ? parseFloat(opt2Price) : null,
+        quantity: quantity || (unit === 'lot' ? 1 : 100),
+        unit,
+        opt1_enabled: false,
+        opt1_pct: null,
+        opt1_price: null,
+        opt2_enabled: false,
+        opt2_pct: null,
+        opt2_price: null,
         opt3_enabled: opt3Enabled,
         opt3_pct: opt3Enabled ? parseFloat(opt3Pct) : null,
         opt3_price: opt3Enabled ? parseFloat(opt3Price) : null,
@@ -259,12 +229,12 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
           <div className="smart-inputs-row">
             <div className="input-group flex-1">
               <label>股號</label>
-              <input
-                type="text"
-                className="form-input"
-                placeholder="例如: 2330"
+              <StockCodeCombobox
                 value={stockCode}
-                onChange={(e) => setStockCode(e.target.value.toUpperCase())}
+                onChange={setStockCode}
+                onSelectHolding={handleSelectHolding}
+                positions={positions}
+                quotes={quotes}
               />
               {currentQuote && (
                 <span className="input-hint">
@@ -274,7 +244,39 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
             </div>
 
             <div className="input-group flex-1">
-              <label>預填現有零股庫存 (股)</label>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+                <label style={{ margin: 0 }}>預填委託數量 ({unit === 'lot' ? '張' : '股'})</label>
+                <div className="margin-submode-toggles" style={{ flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className={`margin-submode-btn ${unit === 'lot' ? 'active' : ''}`}
+                    onClick={() => {
+                      setUnit('lot');
+                      if (currentPos && currentPos.quantity >= 1000) {
+                        setQuantity(Math.min(999, Math.floor(currentPos.quantity / 1000)));
+                      } else if (quantity > 999 || quantity <= 0) {
+                        setQuantity(1);
+                      }
+                    }}
+                    title="整股委託 (單位：張)"
+                  >
+                    整股 (張)
+                  </button>
+                  <button
+                    type="button"
+                    className={`margin-submode-btn ${unit === 'share' ? 'active' : ''}`}
+                    onClick={() => {
+                      setUnit('share');
+                      if (currentPos && currentPos.quantity > 0 && currentPos.quantity < 1000) {
+                        setQuantity(Math.round(currentPos.quantity));
+                      }
+                    }}
+                    title="盤中零股委託 (單位：股)"
+                  >
+                    零股 (股)
+                  </button>
+                </div>
+              </div>
               <div className="input-with-action">
                 <input
                   type="number"
@@ -288,131 +290,34 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
                   <button
                     type="button"
                     className="btn-fill-holding"
-                    title="帶入庫存"
-                    onClick={() => setQuantity(Math.min(999, Math.round(currentPos.quantity)))}
+                    title="帶入庫存（>=1000股自動切換為張）"
+                    onClick={() => {
+                      const resolved = resolveHoldingQtyUnit(currentPos);
+                      setUnit(resolved.unit);
+                      setQuantity(resolved.qty);
+                    }}
                   >
                     帶入庫存
                   </button>
                 )}
               </div>
               {currentPos && (
-                <span className="input-hint">現有持股: {Math.round(currentPos.quantity).toLocaleString()} 股</span>
+                <span className="input-hint">
+                  現有持股: {Math.round(currentPos.quantity).toLocaleString()} 股
+                  {currentPos.quantity >= 1000
+                    ? ` (${Math.floor(currentPos.quantity / 1000)} 張${currentPos.quantity % 1000 > 0 ? `零 ${Math.round(currentPos.quantity % 1000)} 股` : ''})`
+                    : ''}
+                </span>
               )}
             </div>
           </div>
         </div>
 
-        {/* 選項 1: 現價高於 N% 或 M 元 */}
-        <div className={`smart-card-section option-card ${opt1Enabled ? 'is-active border-up' : ''}`}>
-          <div className="section-title-bar">
-            <div className="opt-title-wrap">
-              <span className="opt-badge badge-opt1">選項 1</span>
-              <span className="step-title">現價高於 N% 或 M 元 發出通知</span>
-            </div>
-            <label className="toggle-switch">
-              <input
-                type="checkbox"
-                checked={opt1Enabled}
-                onChange={(e) => setOpt1Enabled(e.target.checked)}
-              />
-              <span className="slider round"></span>
-            </label>
-          </div>
-
-          {opt1Enabled && (
-            <div className="option-content-body">
-              <div className="smart-grid-2">
-                <div className="input-group">
-                  <label>高於漲幅（N%）</label>
-                  <div className="input-with-unit">
-                    <input
-                      type="number"
-                      step="0.1"
-                      className="form-input"
-                      value={opt1Pct}
-                      onChange={(e) => handleOpt1PctChange(e.target.value)}
-                    />
-                    <span className="unit-suffix">%</span>
-                  </div>
-                </div>
-                <div className="input-group">
-                  <label>對應金額（M 元）</label>
-                  <div className="input-with-unit">
-                    <span className="unit-prefix">$</span>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="form-input"
-                      value={opt1Price}
-                      onChange={(e) => handleOpt1PriceChange(e.target.value)}
-                    />
-                    <span className="unit-suffix">元</span>
-                  </div>
-                </div>
-              </div>
-              <span className="input-hint">💡 兩欄即時自動換算，達到此門檻立即彈出高價 Toast 通知。</span>
-            </div>
-          )}
-        </div>
-
-        {/* 選項 2: 現價低於 N% 或 M 元 */}
-        <div className={`smart-card-section option-card ${opt2Enabled ? 'is-active border-down' : ''}`}>
-          <div className="section-title-bar">
-            <div className="opt-title-wrap">
-              <span className="opt-badge badge-opt2">選項 2</span>
-              <span className="step-title">現價低於 N% 或 M 元 發出通知</span>
-            </div>
-            <label className="toggle-switch">
-              <input
-                type="checkbox"
-                checked={opt2Enabled}
-                onChange={(e) => setOpt2Enabled(e.target.checked)}
-              />
-              <span className="slider round"></span>
-            </label>
-          </div>
-
-          {opt2Enabled && (
-            <div className="option-content-body">
-              <div className="smart-grid-2">
-                <div className="input-group">
-                  <label>低於跌幅（N%）</label>
-                  <div className="input-with-unit">
-                    <input
-                      type="number"
-                      step="0.1"
-                      className="form-input"
-                      value={opt2Pct}
-                      onChange={(e) => handleOpt2PctChange(e.target.value)}
-                    />
-                    <span className="unit-suffix">%</span>
-                  </div>
-                </div>
-                <div className="input-group">
-                  <label>對應金額（M 元）</label>
-                  <div className="input-with-unit">
-                    <span className="unit-prefix">$</span>
-                    <input
-                      type="number"
-                      step="0.01"
-                      className="form-input"
-                      value={opt2Price}
-                      onChange={(e) => handleOpt2PriceChange(e.target.value)}
-                    />
-                    <span className="unit-suffix">元</span>
-                  </div>
-                </div>
-              </div>
-              <span className="input-hint">💡 用於下檔停損或關鍵防守價跌破時發出通知。</span>
-            </div>
-          )}
-        </div>
-
-        {/* 選項 3: 現價高於 N% 或 M 元，啟動高點獲利條件判斷，衝高回落 X% 發出通知 */}
+        {/* 選項 1 (後端 opt3): 現價高於 N% 或 M 元，啟動高點獲利條件判斷，衝高回落 X% 發出通知 */}
         <div className={`smart-card-section option-card ${opt3Enabled ? 'is-active border-trailing' : ''}`}>
           <div className="section-title-bar">
             <div className="opt-title-wrap">
-              <span className="opt-badge badge-opt3">選項 3</span>
+              <span className="opt-badge badge-opt3">選項 1</span>
               <span className="step-title">高於門檻啟動高點獲利判斷，衝高回落 X% 發出通知</span>
             </div>
             <label className="toggle-switch">
@@ -475,11 +380,11 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
           )}
         </div>
 
-        {/* 選項 4: 現價跌破均線（5MA、10MA、20MA）發出通知 */}
+        {/* 選項 2 (後端 opt4): 現價跌破均線（5MA、10MA、20MA）發出通知 */}
         <div className={`smart-card-section option-card ${opt4Enabled ? 'is-active border-ma' : ''}`}>
           <div className="section-title-bar">
             <div className="opt-title-wrap">
-              <span className="opt-badge badge-opt4">選項 4</span>
+              <span className="opt-badge badge-opt4">選項 2</span>
               <span className="step-title">現價跌破均線（5MA、10MA、20MA）發出通知</span>
             </div>
             <label className="toggle-switch">
@@ -562,7 +467,7 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
                     <div className="card-stock-info">
                       <span className="card-stock-code">{order.code}</span>
                       <span className="card-stock-name">{order.name || order.code}</span>
-                      <span className="card-qty-badge">{order.quantity} 股</span>
+                      <span className="card-qty-badge">{order.quantity} {order.unit === 'lot' ? '張' : '股'}</span>
                     </div>
                     <div className="card-status-badge">
                       {isPending && <span className="badge-pending">👀 09:00 盯盤中</span>}
@@ -574,19 +479,19 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
                   <div className="card-conditions-summary">
                     {order.opt1_enabled && (
                       <div className="cond-item">
-                        <span className="cond-label">選項1 (高於):</span>
+                        <span className="cond-label">舊選項 (高於):</span>
                         <span className="cond-val text-up">+{order.opt1_pct}% (${order.opt1_price})</span>
                       </div>
                     )}
                     {order.opt2_enabled && (
                       <div className="cond-item">
-                        <span className="cond-label">選項2 (低於):</span>
+                        <span className="cond-label">舊選項 (低於):</span>
                         <span className="cond-val text-down">{order.opt2_pct}% (${order.opt2_price})</span>
                       </div>
                     )}
                     {order.opt3_enabled && (
                       <div className="cond-item">
-                        <span className="cond-label">選項3 (衝高回落):</span>
+                        <span className="cond-label">選項1 (衝高回落):</span>
                         <span className="cond-val text-trailing">
                           &gt;+{order.opt3_pct}% 回落 -{order.opt3_trailing_pct}%
                         </span>
@@ -594,7 +499,7 @@ export const SmartOrderTab: React.FC<SmartOrderTabProps> = ({
                     )}
                     {order.opt4_enabled && (
                       <div className="cond-item">
-                        <span className="cond-label">選項4 (跌破均線):</span>
+                        <span className="cond-label">選項2 (跌破均線):</span>
                         <span className="cond-val text-ma">破 {order.opt4_ma_type}</span>
                       </div>
                     )}

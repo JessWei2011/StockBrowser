@@ -3,6 +3,7 @@ import type { GlobalIndicesResponse, MarketIndexState, GlobalIndexItem } from '.
 import { fetchGlobalIndices } from '../services/api';
 import { loadGlobalIndicesCache, saveGlobalIndicesCache } from '../services/storageCache';
 import { GlobalIndexChartModal } from './GlobalIndexChartModal';
+import { buildIndexTimelineLayout } from '../utils/indexTimeline';
 
 interface GlobalIndicesModalProps {
   isOpen: boolean;
@@ -37,20 +38,25 @@ const getTxfSession = (twMarketStatus?: { isOpen: boolean; badgeLabel: string; b
 };
 
 interface SparklineInput {
+  code?: string;
   reference?: number | null;
   price?: number | null;
   open?: number | null;
   points?: number[];
+  pointTimestamps?: number[];
 }
 
 // 專屬大尺寸 Yahoo 風格分時走勢卡片折線圖元件（具備超高容錯與防崩潰機制）
 const YahooCardSparkline: React.FC<{ item: SparklineInput }> = ({ item }) => {
   const uid = useId().replace(/[^a-zA-Z0-9]/g, '');
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
   const W = 280;
-  const H = 64;
+  const padX = 6;
+  const usableW = W - padX * 2;
   const padTop = 4;
   const padBottom = 4;
-  const usableH = H - padTop - padBottom;
 
   const validPrice = typeof item.price === 'number' && Number.isFinite(item.price) && item.price > 0 ? item.price : 0;
   const validRef = typeof item.reference === 'number' && Number.isFinite(item.reference) && item.reference > 0
@@ -61,13 +67,27 @@ const YahooCardSparkline: React.FC<{ item: SparklineInput }> = ({ item }) => {
   const y = validRef;
   const z = validPrice > 0 ? validPrice : y;
 
-  const validPoints = Array.isArray(item.points)
-    ? item.points.filter((pt): pt is number => typeof pt === 'number' && Number.isFinite(pt) && pt > 0)
-    : [];
+  const srcPts = Array.isArray(item.points) ? item.points : [];
+  const srcTs = Array.isArray(item.pointTimestamps) ? item.pointTimestamps : [];
+  const hasMatchingTs = srcTs.length === srcPts.length;
+
+  const validPoints: number[] = [];
+  const validTs: number[] = [];
+  for (let i = 0; i < srcPts.length; i++) {
+    const pt = srcPts[i];
+    if (typeof pt === 'number' && Number.isFinite(pt) && pt > 0) {
+      validPoints.push(pt);
+      if (hasMatchingTs && typeof srcTs[i] === 'number' && Number.isFinite(srcTs[i]) && srcTs[i] > 0) {
+        validTs.push(srcTs[i]);
+      }
+    }
+  }
 
   let pts = validPoints.length >= 2
     ? [...validPoints]
     : (validPoints.length === 1 ? [validPoints[0], z] : [validOpen, z]);
+
+  const alignedTs = validPoints.length >= 2 && validTs.length === validPoints.length ? validTs : [];
 
   if (pts.length === 0) pts = [y, z];
   if (pts.length === 1) pts = [pts[0], pts[0]];
@@ -76,6 +96,12 @@ const YahooCardSparkline: React.FC<{ item: SparklineInput }> = ({ item }) => {
   if (pts.length > 0 && z > 0) {
     pts[pts.length - 1] = z;
   }
+
+  const timeline = buildIndexTimelineLayout(item.code, pts, alignedTs);
+  const chartH = 62;
+  const axisH = timeline.isTwTimeline ? 16 : 0;
+  const H = chartH + axisH;
+  const usableH = chartH - padTop - padBottom;
 
   let minVal = y;
   let maxVal = y;
@@ -97,21 +123,20 @@ const YahooCardSparkline: React.FC<{ item: SparklineInput }> = ({ item }) => {
 
   const rawBaseY = getY(y);
   const baseY = Number.isFinite(rawBaseY)
-    ? Math.max(padTop, Math.min(H - padBottom, Math.round(rawBaseY * 10) / 10))
-    : Math.round(H / 2);
-  const totalPts = pts.length;
+    ? Math.max(padTop, Math.min(chartH - padBottom, Math.round(rawBaseY * 10) / 10))
+    : Math.round(chartH / 2);
 
-  const coords: Array<[number, number]> = pts.map((pt, i) => {
-    const x = totalPts > 1 ? (i / (totalPts - 1)) * (W - 8) + 4 : W / 2;
-    const cy = Math.max(padTop, Math.min(H - padBottom, getY(pt)));
+  const coords: Array<[number, number]> = timeline.points.map((pt) => {
+    const x = padX + pt.ratio * usableW;
+    const cy = Math.max(padTop, Math.min(chartH - padBottom, getY(pt.price)));
     return [
-      Number.isFinite(x) ? Math.round(x * 10) / 10 : 4,
+      Number.isFinite(x) ? Math.round(x * 10) / 10 : padX,
       Number.isFinite(cy) ? Math.round(cy * 10) / 10 : baseY,
     ];
   });
 
-  const firstX = coords.length > 0 && Number.isFinite(coords[0][0]) ? coords[0][0] : 4;
-  const lastX = coords.length > 0 && Number.isFinite(coords[coords.length - 1][0]) ? coords[coords.length - 1][0] : W - 4;
+  const firstX = coords.length > 0 && Number.isFinite(coords[0][0]) ? coords[0][0] : padX;
+  const lastX = coords.length > 0 && Number.isFinite(coords[coords.length - 1][0]) ? coords[coords.length - 1][0] : W - padX;
   const lastY = coords.length > 0 && Number.isFinite(coords[coords.length - 1][1]) ? coords[coords.length - 1][1] : baseY;
 
   const lineD = coords.reduce((acc, [x, cy], i) => `${acc} ${i === 0 ? 'M' : 'L'} ${x} ${cy}`, '');
@@ -120,57 +145,180 @@ const YahooCardSparkline: React.FC<{ item: SparklineInput }> = ({ item }) => {
   const isUp = z >= y;
   const pointColor = isUp ? '#ff5964' : '#22c55e';
   const clipAboveH = Math.max(0, baseY);
-  const clipBelowH = Math.max(0, H - baseY);
+  const clipBelowH = Math.max(0, chartH - baseY);
+
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg || timeline.points.length === 0) return;
+    const rect = svg.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * W;
+    const targetRatio = Math.max(0, Math.min(1, (relX - padX) / Math.max(usableW, 1)));
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < timeline.points.length; i++) {
+      const dist = Math.abs(timeline.points[i].ratio - targetRatio);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    setHoverIdx(bestIdx);
+  };
+
+  const activeHoverPt = hoverIdx !== null ? timeline.points[hoverIdx] : null;
+  const activeHoverCoord = hoverIdx !== null ? coords[hoverIdx] : null;
+  const fmtPrice = (v: number) => v.toLocaleString('zh-TW', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   return (
-    <svg className="yahoo-modal-sparkline" viewBox={`0 0 ${W} ${H}`} width="100%" height={H}>
-      <defs>
-        <linearGradient id={`m-grad-up-${uid}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#ff5964" stopOpacity="0.45" />
-          <stop offset="90%" stopColor="#ff5964" stopOpacity="0.05" />
-        </linearGradient>
+    <div
+      className="yahoo-modal-sparkline-wrap"
+      onMouseLeave={() => setHoverIdx(null)}
+    >
+      <svg
+        ref={svgRef}
+        className="yahoo-modal-sparkline"
+        viewBox={`0 0 ${W} ${H}`}
+        width="100%"
+        height={H}
+        onMouseMove={handleMouseMove}
+      >
+        <defs>
+          <linearGradient id={`m-grad-up-${uid}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="#ff5964" stopOpacity="0.45" />
+            <stop offset="90%" stopColor="#ff5964" stopOpacity="0.05" />
+          </linearGradient>
 
-        <linearGradient id={`m-grad-down-${uid}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="10%" stopColor="#22c55e" stopOpacity="0.05" />
-          <stop offset="100%" stopColor="#22c55e" stopOpacity="0.45" />
-        </linearGradient>
+          <linearGradient id={`m-grad-down-${uid}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="10%" stopColor="#22c55e" stopOpacity="0.05" />
+            <stop offset="100%" stopColor="#22c55e" stopOpacity="0.45" />
+          </linearGradient>
 
-        <clipPath id={`m-clip-above-${uid}`}>
-          <rect x="0" y="0" width={W} height={clipAboveH} />
-        </clipPath>
+          <clipPath id={`m-clip-above-${uid}`}>
+            <rect x="0" y="0" width={W} height={clipAboveH} />
+          </clipPath>
 
-        <clipPath id={`m-clip-below-${uid}`}>
-          <rect x="0" y={baseY} width={W} height={clipBelowH} />
-        </clipPath>
-      </defs>
+          <clipPath id={`m-clip-below-${uid}`}>
+            <rect x="0" y={baseY} width={W} height={clipBelowH} />
+          </clipPath>
+        </defs>
 
-      {/* 昨收基準線 */}
-      <line
-        x1="2"
-        y1={baseY}
-        x2={W - 2}
-        y2={baseY}
-        stroke="var(--border-color, #94a3b8)"
-        strokeDasharray="3,2.5"
-        strokeWidth="1"
-        opacity="0.85"
-      />
+        {/* 整點垂直虛線格線 */}
+        {timeline.ticks.map((tick) => {
+          const tx = Math.round((padX + tick.ratio * usableW) * 10) / 10;
+          return (
+            <line
+              key={`grid-${tick.label}`}
+              x1={tx}
+              y1={padTop}
+              x2={tx}
+              y2={chartH - 1}
+              stroke="var(--border-color, #94a3b8)"
+              strokeDasharray="2,2.5"
+              strokeWidth="0.75"
+              opacity="0.35"
+            />
+          );
+        })}
 
-      {/* 基準線上：紅線 + 紅漸層 */}
-      <g clipPath={`url(#m-clip-above-${uid})`}>
-        <path d={areaD} fill={`url(#m-grad-up-${uid})`} />
-        <path d={lineD} fill="none" stroke="#ff5964" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-      </g>
+        {/* 昨收基準線 */}
+        <line
+          x1={padX}
+          y1={baseY}
+          x2={W - padX}
+          y2={baseY}
+          stroke="var(--border-color, #94a3b8)"
+          strokeDasharray="3,2.5"
+          strokeWidth="1"
+          opacity="0.85"
+        />
 
-      {/* 基準線下：綠線 + 綠漸層 */}
-      <g clipPath={`url(#m-clip-below-${uid})`}>
-        <path d={areaD} fill={`url(#m-grad-down-${uid})`} />
-        <path d={lineD} fill="none" stroke="#22c55e" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
-      </g>
+        {/* 基準線上：紅線 + 紅漸層 */}
+        <g clipPath={`url(#m-clip-above-${uid})`}>
+          <path d={areaD} fill={`url(#m-grad-up-${uid})`} />
+          <path d={lineD} fill="none" stroke="#ff5964" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+        </g>
 
-      {/* 端點圓點 */}
-      <circle cx={lastX} cy={lastY} r="3" fill={pointColor} stroke="var(--bg-card, #ffffff)" strokeWidth="1.5" />
-    </svg>
+        {/* 基準線下：綠線 + 綠漸層 */}
+        <g clipPath={`url(#m-clip-below-${uid})`}>
+          <path d={areaD} fill={`url(#m-grad-down-${uid})`} />
+          <path d={lineD} fill="none" stroke="#22c55e" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+        </g>
+
+        {/* 端點圓點 */}
+        <circle cx={lastX} cy={lastY} r="3" fill={pointColor} stroke="var(--bg-card, #ffffff)" strokeWidth="1.5" />
+
+        {/* 滑鼠懸停準星與點位 */}
+        {activeHoverCoord && (
+          <>
+            <line
+              x1={activeHoverCoord[0]}
+              y1={padTop}
+              x2={activeHoverCoord[0]}
+              y2={chartH - 1}
+              stroke="var(--text-secondary, #94a3b8)"
+              strokeWidth="0.9"
+              opacity="0.8"
+            />
+            <circle
+              cx={activeHoverCoord[0]}
+              cy={activeHoverCoord[1]}
+              r="3"
+              fill={activeHoverPt && activeHoverPt.price >= y ? '#ff5964' : '#22c55e'}
+              stroke="var(--bg-card, #ffffff)"
+              strokeWidth="1.2"
+            />
+          </>
+        )}
+
+        {/* 底部小時時間軸 */}
+        {timeline.isTwTimeline && (
+          <g className="yahoo-sparkline-axis">
+            <line
+              x1={padX}
+              y1={chartH}
+              x2={W - padX}
+              y2={chartH}
+              stroke="var(--border-color, #94a3b8)"
+              strokeWidth="0.75"
+              opacity="0.45"
+            />
+            {timeline.ticks.map((tick) => {
+              const tx = Math.round((padX + tick.ratio * usableW) * 10) / 10;
+              const anchor = tick.ratio < 0.04 ? 'start' : tick.ratio > 0.96 ? 'end' : 'middle';
+              return (
+                <g key={`tick-${tick.label}`}>
+                  <line
+                    x1={tx}
+                    y1={chartH}
+                    x2={tx}
+                    y2={chartH + 3}
+                    stroke="var(--border-color, #94a3b8)"
+                    strokeWidth="0.8"
+                    opacity="0.6"
+                  />
+                  <text
+                    x={tx}
+                    y={chartH + 12.5}
+                    textAnchor={anchor}
+                    fontSize="9.5"
+                    fontFamily="var(--font-mono, monospace)"
+                    fill="var(--text-muted, #94a3b8)"
+                  >
+                    {tick.label}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        )}
+      </svg>
+      {activeHoverPt && (
+        <div className="sparkline-hover-tooltip modal-sparkline-tooltip">
+          {activeHoverPt.timeLabel ? `${activeHoverPt.timeLabel} · ` : ''}
+          {fmtPrice(activeHoverPt.price)}
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -332,10 +480,12 @@ const GlobalIndicesModalContent: React.FC<GlobalIndicesModalProps> = ({
         <div className="yahoo-card-chart-area">
           <YahooCardSparkline
             item={{
+              code: item.code || defaultCode,
               reference: ref,
               price: item.price,
               open: item.open,
               points: item.points,
+              pointTimestamps: item.pointTimestamps,
             }}
           />
         </div>
@@ -536,9 +686,9 @@ const GlobalIndicesModalContent: React.FC<GlobalIndicesModalProps> = ({
         <div className="global-modal-time-banner">
           <span className="time-banner-icon">🕒</span>
           <span className="time-banner-text">
-            {activeTab === 'all' && '全球主要交易時段：台股 09:00~13:30 ｜ 美股 台北 21:30~04:00 (夏令) ｜ 亞股日韓 08:00~14:30'}
+            {activeTab === 'all' && '全球主要交易時段：台股 09:00~13:30 ｜ 美股 23/5 全天候 (美東 日21:00~五20:00，每日維護 1 小時) ｜ 亞股日韓 08:00~14:30'}
             {activeTab === 'tw' && '台股現貨：09:00 ~ 13:30 ｜ 台指期貨：日盤 08:45 ~ 13:45、夜盤 15:00 ~ 次日 05:00'}
-            {activeTab === 'us' && `美股時段：${data?.marketSummary?.us?.hours || '台北 21:30~04:00 (夏令) / 22:30~05:00 (冬令) ｜ 美東 09:30~16:00'}`}
+            {activeTab === 'us' && `美股時段：${data?.marketSummary?.us?.hours || '台北 21:30~04:00 (夏令正規) / 22:30~05:00 (冬令正規) ｜ 23/5 全天候 (每日維護 1 小時)'}`}
             {activeTab === 'asia' && '亞股時段：日股 台北 08:00~14:30 (10:30~11:30 午休) ｜ 韓股 台北 08:00~14:30 (全日連續交易)'}
           </span>
         </div>

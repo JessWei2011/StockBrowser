@@ -133,6 +133,7 @@ async def init_db():
             code TEXT NOT NULL,
             name TEXT NOT NULL DEFAULT '',
             quantity INTEGER NOT NULL DEFAULT 100,
+            unit TEXT NOT NULL DEFAULT 'share',
             opt1_enabled INTEGER NOT NULL DEFAULT 0,
             opt1_pct REAL,
             opt1_price REAL,
@@ -167,6 +168,7 @@ async def init_db():
             ("opt3_trailing_pct", "REAL"),
             ("opt4_enabled", "INTEGER DEFAULT 0"),
             ("opt4_ma_type", "TEXT DEFAULT '5MA'"),
+            ("unit", "TEXT DEFAULT 'share'"),
         ]:
             try:
                 await db.execute(f"ALTER TABLE smart_orders ADD COLUMN {col_def[0]} {col_def[1]}")
@@ -243,6 +245,26 @@ async def init_db():
         """)
         await db.execute("""
         CREATE INDEX IF NOT EXISTS idx_pocket_daily_deals_date ON pocket_daily_deals(trade_date);
+        """)
+        await db.execute("""
+        CREATE TABLE IF NOT EXISTS calendar_overrides (
+            event_key TEXT PRIMARY KEY,
+            year INTEGER NOT NULL,
+            month INTEGER NOT NULL,
+            event_type TEXT NOT NULL,
+            category TEXT NOT NULL,
+            date TEXT NOT NULL,
+            time TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            tag TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            impact TEXT NOT NULL DEFAULT 'High',
+            source_url TEXT NOT NULL DEFAULT '',
+            verified_at TEXT NOT NULL
+        );
+        """)
+        await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_calendar_overrides_ym ON calendar_overrides(year, month);
         """)
         await db.commit()
 
@@ -695,20 +717,21 @@ async def create_smart_order(order_dict: dict) -> dict:
         await db.execute(
             """
             INSERT INTO smart_orders (
-                id, code, name, quantity,
+                id, code, name, quantity, unit,
                 opt1_enabled, opt1_pct, opt1_price,
                 opt2_enabled, opt2_pct, opt2_price,
                 opt3_enabled, opt3_pct, opt3_price, opt3_trailing_pct,
                 opt4_enabled, opt4_ma_type,
                 status, created_at, updated_at,
                 triggered_at, trigger_reason, peak_price
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 order_dict["id"],
                 order_dict["code"],
                 order_dict.get("name", ""),
                 order_dict.get("quantity", 100),
+                order_dict.get("unit", "share"),
                 1 if order_dict.get("opt1_enabled") else 0,
                 order_dict.get("opt1_pct"),
                 order_dict.get("opt1_price"),
@@ -842,6 +865,58 @@ async def save_stock_ai_note(code: str, name: str, business: str, customers: str
         "raw_text": raw_text,
         "updated_at": ts
     }
+
+
+async def get_all_calendar_overrides() -> dict[str, dict]:
+    """讀取所有已由線上比對校正的行事曆覆寫紀錄，以 event_key 為鍵"""
+    async with get_db_connection() as db:
+        async with db.execute("SELECT * FROM calendar_overrides") as cur:
+            rows = await cur.fetchall()
+            return {row["event_key"]: dict(row) for row in rows}
+
+
+async def upsert_calendar_overrides(items: list[dict]) -> int:
+    """批次寫入或更新線上校正後的行事曆事件"""
+    if not items:
+        return 0
+    ts = now_iso()
+    async with get_db_connection() as db:
+        for it in items:
+            await db.execute("""
+            INSERT INTO calendar_overrides (
+                event_key, year, month, event_type, category, date, time,
+                title, tag, detail, impact, source_url, verified_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(event_key) DO UPDATE SET
+                year = excluded.year,
+                month = excluded.month,
+                event_type = excluded.event_type,
+                category = excluded.category,
+                date = excluded.date,
+                time = excluded.time,
+                title = excluded.title,
+                tag = excluded.tag,
+                detail = excluded.detail,
+                impact = excluded.impact,
+                source_url = excluded.source_url,
+                verified_at = excluded.verified_at
+            """, (
+                it["event_key"],
+                int(it["year"]),
+                int(it["month"]),
+                it["event_type"],
+                it["category"],
+                it["date"],
+                it.get("time", ""),
+                it["title"],
+                it["tag"],
+                it.get("detail", ""),
+                it.get("impact", "High"),
+                it.get("source_url", ""),
+                ts,
+            ))
+        await db.commit()
+    return len(items)
 
 
 async def _ensure_pocket_migrated(db: aiosqlite.Connection) -> Optional[float]:

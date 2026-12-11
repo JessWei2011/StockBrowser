@@ -218,6 +218,13 @@ async def get_calendar_events(
     m = month or now.month
     return await calendar_service.get_month_calendar(y, m)
 
+
+@router.post("/calendar/calibrate")
+async def calibrate_calendar_events(months_ahead: int = Query(3, ge=1, le=6)):
+    """手動觸發透過 Gemini + Google Search Grounding 線上搜尋比對並校正未來數月行事曆"""
+    from backend.app.services.calendar_service import calendar_service
+    return await calendar_service.calibrate_upcoming_events(months_ahead=months_ahead, reason="manual_api")
+
 @router.get("/news")
 async def get_financial_news(date: Optional[str] = Query(None)):
     """取得台股與重要財經新聞（支援滾動保留最新 5 個交易日，降冪排列）"""
@@ -645,9 +652,15 @@ async def create_new_smart_order(body: CreateSmartOrderRequest):
     if not code:
         raise HTTPException(status_code=400, detail="商品代碼不得為空")
     
-    qty = body.quantity or 100
+    unit = (body.unit or "share").strip().lower()
+    if unit not in ("lot", "share"):
+        raise HTTPException(status_code=400, detail="委託單位必須為 lot (張) 或 share (股)")
+
+    qty = body.quantity if body.quantity is not None else (1 if unit == "lot" else 100)
     if qty <= 0 or qty > 999:
-        raise HTTPException(status_code=400, detail="盤中零股委託股數必須介於 1 至 999 股")
+        unit_label = "整股委託張數" if unit == "lot" else "盤中零股委託股數"
+        unit_name = "張" if unit == "lot" else "股"
+        raise HTTPException(status_code=400, detail=f"{unit_label}必須介於 1 至 999 {unit_name}")
 
     # 至少要致能 1 個選項
     if not (body.opt1_enabled or body.opt2_enabled or body.opt3_enabled or body.opt4_enabled):
@@ -689,6 +702,7 @@ async def create_new_smart_order(body: CreateSmartOrderRequest):
         "code": code,
         "name": stock_name,
         "quantity": qty,
+        "unit": unit,
         "opt1_enabled": body.opt1_enabled,
         "opt1_pct": body.opt1_pct,
         "opt1_price": body.opt1_price,
@@ -871,6 +885,20 @@ async def update_stock_ai_note(code: str, body: UpdateStockAiNoteRequest):
         name=body.name or ""
     )
     return note
+
+@router.get("/tsmc-spread")
+async def get_tsmc_spread(refresh: bool = False):
+    """取得台積電現貨 (2330) vs 台積電期貨 (CDFR1) 價差分析與走勢"""
+    from backend.app.services.tsmc_spread_service import tsmc_spread_service
+    if refresh:
+        return await tsmc_spread_service.refresh_from_broker()
+    return tsmc_spread_service.get_state()
+
+@router.post("/tsmc-spread/refresh")
+async def refresh_tsmc_spread():
+    """手動刷新台積電現貨與期貨最新快照"""
+    from backend.app.services.tsmc_spread_service import tsmc_spread_service
+    return await tsmc_spread_service.refresh_from_broker()
 
 
 

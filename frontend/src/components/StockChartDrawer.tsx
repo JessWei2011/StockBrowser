@@ -30,6 +30,7 @@ interface StockChartDrawerProps {
   backfillTrigger?: number;
   isStandalone?: boolean;
   initialTab?: TabKey;
+  defaultInterval?: '1d' | '60m';
   onToggleTheme?: () => void;
 }
 
@@ -363,7 +364,7 @@ function updateRightPriceBadges(
   container.innerHTML = html;
 }
 
-export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
+const StockChartDrawerInner: React.FC<StockChartDrawerProps> = ({
   code,
   isOpen,
   onClose,
@@ -384,6 +385,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
   backfillTrigger = 0,
   isStandalone = false,
   initialTab = 'kd',
+  defaultInterval = '1d',
   onToggleTheme,
 }) => {
   const [data, setData] = useState<StockChartData | null>(null);
@@ -392,7 +394,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
   const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
   const [marginSubMode, setMarginSubMode] = useState<'maintenance' | 'balance'>('balance');
   const [kdPeriod, setKdPeriod] = useState<KdPeriod>('daily');
-  const [klineInterval, setKlineInterval] = useState<'1d' | '60m'>('1d');
+  const [klineInterval, setKlineInterval] = useState<'1d' | '60m'>(defaultInterval);
   const [intervalNotice, setIntervalNotice] = useState<string | null>(null);
   const supports60m = Boolean(code);
   const canLiveUpdate = resolveIsChartLiveWindow(isChartLiveWindow, twMarketCalendar);
@@ -414,9 +416,9 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     if (
       data &&
       data.code === code &&
-      data.institutional.length === 0 &&
-      data.margin.length === 0 &&
-      data.holders.length === 0
+      (data.institutional?.length ?? 0) === 0 &&
+      (data.margin?.length ?? 0) === 0 &&
+      (data.holders?.length ?? 0) === 0
     ) {
       setActiveTab((prev) => (prev === 'chips' || prev === 'margin' || prev === 'holders' ? 'kd' : prev));
     }
@@ -434,18 +436,16 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
   const subInstanceRef = useRef<echarts.ECharts | null>(null);
   const zoomRangeRef = useRef<{ start: number; end: number } | null>(null);
 
-  // 當 code 變更時重設縮放記憶，確保新開啟的股票以預設視角呈現
+  // 當 code 或預設週期變更時重設縮放記憶與初始週期（進入後右上角仍可動態切換）
   useEffect(() => {
     zoomRangeRef.current = null;
     setIntervalNotice(null);
-    if (!supports60m) {
-      setKlineInterval('1d');
-    }
-  }, [code, supports60m]);
+    setKlineInterval(supports60m ? defaultInterval : '1d');
+  }, [code, supports60m, defaultInterval]);
 
-  // 當抽屜關閉或 code 變更時，徹底銷毀 ECharts instance 以釋放記憶體與 DOM 關聯
+  // 當抽屜關閉或進入 loading（DOM 即將卸載）時，徹底銷毀 ECharts instance 以釋放記憶體與避免持有無效 DOM
   useEffect(() => {
-    if (!isOpen) {
+    if (!isOpen || loading) {
       echarts.disconnect('stock_chart_sync_group');
       if (mainInstanceRef.current && !mainInstanceRef.current.isDisposed()) {
         mainInstanceRef.current.dispose();
@@ -455,11 +455,15 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       }
       mainInstanceRef.current = null;
       subInstanceRef.current = null;
+      mainStructKeyRef.current = '';
+      subStructKeyRef.current = '';
+    }
+    if (!isOpen) {
       setData(null);
       setError(null);
       zoomRangeRef.current = null;
     }
-  }, [isOpen]);
+  }, [isOpen, loading]);
 
   // 1. 載入資料（支援 AbortController 取消舊請求與 WS kline_backfilled 自動刷新）
   useEffect(() => {
@@ -476,9 +480,9 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
         if (klineInterval === '60m' && prev && prev.code === res.code) {
           return {
             ...res,
-            institutional: prev.institutional,
-            margin: prev.margin,
-            holders: prev.holders,
+            institutional: res.institutional?.length ? res.institutional : prev.institutional,
+            margin: res.margin?.length ? res.margin : prev.margin,
+            holders: res.holders?.length ? res.holders : prev.holders,
           };
         }
         return res;
@@ -576,6 +580,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
       (k) => k.volume > 0 || k.open !== k.close || k.high !== k.low
     );
     const realTotal = kline.length;
+    if (realTotal === 0) return;
     // 擴充 X 軸日期並增加 35 根未來緩衝留白槽位，以實現放大置中與右側邊界舒適視野
     const expandedDates = kline.map((k) => k.date).concat(new Array(BUFFER_DAYS).fill(''));
 
@@ -825,7 +830,15 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     const structKey = `${data.code}|${klineInterval}|${theme}|${kline.length}`;
     const shouldReplace = mainStructKeyRef.current !== structKey;
     mainStructKeyRef.current = structKey;
-    chart.setOption(option, shouldReplace);
+    try {
+      if (shouldReplace) {
+        chart.setOption({ ...option, animation: false }, true);
+      } else {
+        chart.setOption({ animation: false, xAxis: option.xAxis, series: option.series }, false);
+      }
+    } catch (e) {
+      console.error('[StockChartDrawer] main chart setOption error:', e);
+    }
 
     const dom = mainChartRef.current;
 
@@ -1777,14 +1790,21 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     const subStructKey = `${data.code}|${activeTab}|${klineInterval}|${theme}|${marginSubMode}|${kdPeriod}|${kline.length}`;
     const shouldReplaceSub = subStructKeyRef.current !== subStructKey;
     subStructKeyRef.current = subStructKey;
-    chart.setOption(subOption, shouldReplaceSub);
-
-    // 確保次圖容器在 DOM 變化或分頁切換後即時重新計算畫布尺寸，絕不超出容器或截斷
-    requestAnimationFrame(() => {
-      if (chart && !chart.isDisposed()) {
-        chart.resize();
+    try {
+      if (shouldReplaceSub) {
+        chart.setOption({ ...subOption, animation: false }, true);
+        // 確保次圖容器在結構切換後即時重新計算畫布尺寸，絕不在 1Hz 跳動時重複 resize 造成閃爍
+        requestAnimationFrame(() => {
+          if (chart && !chart.isDisposed()) {
+            chart.resize();
+          }
+        });
+      } else {
+        chart.setOption({ animation: false, xAxis: (subOption as any).xAxis, series: (subOption as any).series }, false);
       }
-    });
+    } catch (e) {
+      console.error('[StockChartDrawer] sub chart setOption error:', e);
+    }
 
     // 監聽次圖縮放平移並同步回主圖 (僅在日K全部副圖或60分K技術指標時同步)
     const isAlignedSubChart =
@@ -1850,22 +1870,28 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     const isAlignedTab =
       ['kd', 'rsi', 'dmi'].includes(activeTab) ||
       (klineInterval === '1d' && ['chips', 'margin', 'holders'].includes(activeTab));
-    if (subChart && !subChart.isDisposed() && isAlignedTab) {
-      mainChart.group = SYNC_GROUP;
-      subChart.group = SYNC_GROUP;
-      echarts.connect(SYNC_GROUP);
-    } else {
-      mainChart.group = '';
-      if (subChart && !subChart.isDisposed()) {
-        subChart.group = '';
+    try {
+      if (subChart && !subChart.isDisposed() && isAlignedTab) {
+        mainChart.group = SYNC_GROUP;
+        subChart.group = SYNC_GROUP;
+        echarts.connect(SYNC_GROUP);
+      } else {
+        mainChart.group = '';
+        if (subChart && !subChart.isDisposed()) {
+          subChart.group = '';
+        }
+        echarts.disconnect(SYNC_GROUP);
       }
-      echarts.disconnect(SYNC_GROUP);
+    } catch (e) {
+      console.error('[StockChartDrawer] echarts.connect error:', e);
     }
 
     return () => {
-      echarts.disconnect(SYNC_GROUP);
+      try {
+        echarts.disconnect(SYNC_GROUP);
+      } catch (_) {}
     };
-  }, [code, activeTab, klineInterval, isOpen]);
+  }, [code, activeTab, klineInterval, isOpen, loading]);
 
   if (!isOpen) return null;
 
@@ -1906,8 +1932,7 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
                   (changePercent ?? 0) > 0 ? 'color-up' : (changePercent ?? 0) < 0 ? 'color-down' : ''
                 }`}
               >
-                現價: {currentPrice} ({changePercent !== undefined && (changePercent ?? 0) > 0 ? '+' : ''}
-                {changePercent?.toFixed(2)}%)
+                現價: {currentPrice} ({typeof changePercent === 'number' && Number.isFinite(changePercent) ? `${changePercent > 0 ? '+' : ''}${changePercent.toFixed(2)}%` : '—'})
               </span>
             )}
             <span
@@ -2051,21 +2076,21 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
                 <button
                   className={`sub-tab-btn ${activeTab === 'chips' ? 'active' : ''}`}
                   onClick={() => setActiveTab('chips')}
-                  title={`三大法人籌碼變動 (${data.institutional.length}日)`}
+                  title={`三大法人籌碼變動 (${data.institutional?.length ?? 0}日)`}
                 >
                   🏛️ 三大法人
                 </button>
                 <button
                   className={`sub-tab-btn ${activeTab === 'margin' ? 'active' : ''}`}
                   onClick={() => setActiveTab('margin')}
-                  title={`資券主力變動 (${data.margin.length}日)`}
+                  title={`資券主力變動 (${data.margin?.length ?? 0}日)`}
                 >
                   ⚡ 資券主力
                 </button>
                 <button
                   className={`sub-tab-btn ${activeTab === 'holders' ? 'active' : ''}`}
                   onClick={() => setActiveTab('holders')}
-                  title={`大戶散戶比例 (${data.holders.length}週)`}
+                  title={`大戶散戶比例 (${data.holders?.length ?? 0}週)`}
                 >
                   👑 大戶散戶
                 </button>
@@ -2219,3 +2244,75 @@ export const StockChartDrawer: React.FC<StockChartDrawerProps> = ({
     </div>
   );
 };
+
+interface ChartErrorBoundaryProps {
+  children: React.ReactNode;
+  code: string | null;
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+interface ChartErrorBoundaryState {
+  hasError: boolean;
+  errorMsg: string;
+}
+
+class ChartDrawerErrorBoundary extends React.Component<ChartErrorBoundaryProps, ChartErrorBoundaryState> {
+  constructor(props: ChartErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false, errorMsg: '' };
+  }
+
+  static getDerivedStateFromError(error: any): ChartErrorBoundaryState {
+    return { hasError: true, errorMsg: error?.message || 'K 線圖表渲染發生異常' };
+  }
+
+  componentDidCatch(error: any, info: any) {
+    console.error('[StockChartDrawer] Caught render error:', error, info);
+  }
+
+  componentDidUpdate(prevProps: ChartErrorBoundaryProps) {
+    if (this.state.hasError && (prevProps.code !== this.props.code || (!prevProps.isOpen && this.props.isOpen))) {
+      this.setState({ hasError: false, errorMsg: '' });
+    }
+  }
+
+  render() {
+    if (this.state.hasError && this.props.isOpen) {
+      return (
+        <div className="chart-drawer-overlay" onClick={this.props.onClose}>
+          <aside className="chart-drawer-panel" onClick={(e) => e.stopPropagation()}>
+            <div className="chart-drawer-header">
+              <div className="chart-drawer-title-area">
+                <span className="chart-stock-code">{this.props.code}</span>
+                <span className="chart-stock-name">圖表載入異常</span>
+              </div>
+              <button type="button" className="btn-drawer-close" onClick={this.props.onClose}>✕</button>
+            </div>
+            <div className="chart-drawer-body">
+              <div className="chart-error-state">
+                <div style={{ fontSize: '24px', marginBottom: '8px' }}>⚠️</div>
+                <div>圖表渲染發生錯誤：{this.state.errorMsg}</div>
+                <button
+                  type="button"
+                  className="btn-retry"
+                  style={{ marginTop: '12px' }}
+                  onClick={() => this.setState({ hasError: false, errorMsg: '' })}
+                >
+                  重新載入圖表
+                </button>
+              </div>
+            </div>
+          </aside>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+export const StockChartDrawer: React.FC<StockChartDrawerProps> = (props) => (
+  <ChartDrawerErrorBoundary code={props.code} isOpen={props.isOpen} onClose={props.onClose}>
+    <StockChartDrawerInner {...props} />
+  </ChartDrawerErrorBoundary>
+);

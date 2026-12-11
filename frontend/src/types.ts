@@ -93,6 +93,7 @@ export interface MarketIndexState {
   volumeText?: string | null;
   volumeAmount?: number | null;
   points?: number[];
+  pointTimestamps?: number[];
   marketStatus?: string | null;
 }
 
@@ -108,14 +109,14 @@ export interface GlobalIndexItem {
   change: number;
   changePercent: number;
   points: number[];
-  marketStatus?: 'open' | 'closed' | 'weekend' | 'lunch' | 'pre' | 'post' | string;
+  marketStatus?: 'open' | 'closed' | 'weekend' | 'lunch' | 'pre' | 'post' | 'overnight' | string;
   statusLabel?: string;
   tradingHours?: string;
 }
 
 export interface MarketSummaryItem {
   isOpen: boolean;
-  status: 'open' | 'closed' | 'weekend' | 'lunch' | 'pre' | 'post' | string;
+  status: 'open' | 'closed' | 'weekend' | 'lunch' | 'pre' | 'post' | 'overnight' | string;
   label: string;
   hours?: string;
 }
@@ -183,6 +184,7 @@ export interface StockMaSummary {
   ma5?: number | null;
   ma10?: number | null;
   ma20?: number | null;
+  ma60?: number | null;
   lastClose?: number | null;
   recentCloses?: number[];
 }
@@ -192,6 +194,7 @@ export interface SmartOrderCondition {
   code: string;
   name?: string;
   quantity: number;
+  unit?: 'lot' | 'share';
   
   opt1_enabled: boolean;
   opt1_pct?: number | null;
@@ -220,6 +223,7 @@ export interface SmartOrderCondition {
 export interface CreateSmartOrderParams {
   code: string;
   quantity: number;
+  unit?: 'lot' | 'share';
   
   opt1_enabled: boolean;
   opt1_pct?: number | null;
@@ -238,6 +242,57 @@ export interface CreateSmartOrderParams {
   opt4_ma_type?: '5MA' | '10MA' | '20MA' | null;
 }
 
+export interface TsmcSpreadPoint {
+  ts: number;
+  time: string;
+  spot: number;
+  futures: number;
+  spread: number;
+}
+
+export interface TsmcSpreadSideQuote {
+  code?: string | null;
+  symbol?: string;
+  name: string;
+  deliveryDate?: string | null;
+  price: number | null;
+  prevClose: number | null;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  bid: number | null;
+  ask: number | null;
+  updatedAt?: string | null;
+}
+
+export interface TsmcSpreadState {
+  phase: 'PRE_OPEN' | 'INTRADAY' | 'LATE_SESSION' | 'AFTER_HOURS';
+  phaseLabel: string;
+  isWatchWindow: boolean;
+  futuresSubscribed: boolean;
+  countdownSeconds: number | null;
+  spot: TsmcSpreadSideQuote;
+  futures: TsmcSpreadSideQuote;
+  spread: number | null;
+  spreadPercent: number | null;
+  spreadDelta: number | null;
+  spreadTrend: 'WIDENING' | 'NARROWING' | 'SYNC';
+  spreadTrendLabel: string;
+  highLowSignal: 'FUTURES_NEW_HIGH' | 'SPOT_NEW_LOW' | 'NONE';
+  highLowLabel: string;
+  formulaText: string;
+  leader: string;
+  leaderCode: string;
+  txfDirection: string;
+  doNotDo: string;
+  watchFocus: string;
+  convergenceReminder?: string | null;
+  pillBadge: string;
+  signalTone: 'up' | 'down' | 'warn' | 'neutral';
+  series: TsmcSpreadPoint[];
+  generatedAt: string;
+}
+
 export interface BootstrapResponse {
   groups: WatchlistGroup[];
   pausedCodes?: string[];
@@ -246,6 +301,7 @@ export interface BootstrapResponse {
   positions?: StockPosition[];
   wealthSummary?: WealthSummary;
   marketIndices?: Record<string, MarketIndexState>;
+  tsmcSpread?: TsmcSpreadState;
   marketCalendar?: MarketCalendarStatus;
   indicators?: Record<string, StockMaSummary>;
   serverVersion: number;
@@ -299,6 +355,7 @@ export interface SmartOrderTriggeredNotification {
   code: string;
   name: string;
   quantity: number;
+  unit?: 'lot' | 'share';
   price: number;
   triggerReason: string;
   optType?: 'opt1' | 'opt2' | 'opt3' | 'opt4';
@@ -314,6 +371,7 @@ export type WebSocketMessage =
       positions?: StockPosition[];
       wealthSummary?: WealthSummary;
       marketIndices?: Record<string, MarketIndexState>;
+      tsmcSpread?: TsmcSpreadState;
       upstream?: UpstreamStatus;
     }
   | {
@@ -323,6 +381,7 @@ export type WebSocketMessage =
       quotes: QuoteState[];
       wealthSummary?: WealthSummary;
       marketIndices?: Record<string, MarketIndexState>;
+      tsmcSpread?: TsmcSpreadState;
       upstream?: UpstreamStatus;
     }
   | {

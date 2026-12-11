@@ -72,6 +72,7 @@ export function loadBootstrapCache(): BootstrapCacheData | null {
             volumeText: null,
             volumeAmount: null,
             points: [],
+            pointTimestamps: [],
           };
         }
         parsed.marketIndices = resetIdx;

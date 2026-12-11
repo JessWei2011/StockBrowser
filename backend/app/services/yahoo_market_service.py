@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import time
 import requests
 from datetime import datetime, timezone
 from typing import Any
@@ -41,6 +42,7 @@ def evaluate_market_session(
     symbol: str,
     meta: dict[str, Any] | None = None,
     quote: dict[str, Any] | None = None,
+    now_dt: datetime | None = None,
 ) -> tuple[str, str, str]:
     """依據時區、開盤時間與 Yahoo meta 判定全球指數即時開休市狀態。
 
@@ -48,23 +50,29 @@ def evaluate_market_session(
     """
     meta = meta or {}
     quote = quote or {}
-    now_ts = datetime.now(timezone.utc).timestamp()
+    now_utc = now_dt.astimezone(timezone.utc) if now_dt else datetime.now(timezone.utc)
+    now_ts = now_utc.timestamp()
 
     if symbol in ("^DJI", "^IXIC", "^SOX"):
         try:
             tz = ZoneInfo("America/New_York")
         except Exception:
             tz = timezone.utc
-        dt = datetime.now(tz)
+        dt = now_utc.astimezone(tz)
         is_dst = dt.tzname() == "EDT"
-        tw_hours = "台北 21:30~04:00 (夏令)" if is_dst else "台北 22:30~05:00 (冬令)"
-        hours_desc = f"{tw_hours} ｜ 美東 09:30~16:00"
+        tw_hours = (
+            "台北 21:30~04:00 (夏令正規) ｜ 23/5 全天候 (08:00~09:00 維護)"
+            if is_dst
+            else "台北 22:30~05:00 (冬令正規) ｜ 23/5 全天候 (09:00~10:00 維護)"
+        )
+        hours_desc = f"{tw_hours} ｜ 美東 23/5 (日21:00~五20:00)"
 
         # 優先讀取 Yahoo currentTradingPeriod 精確判斷（可自動對應休市假期）
         curr = meta.get("currentTradingPeriod", {})
         reg = curr.get("regular", {})
         pre = curr.get("pre", {})
         post = curr.get("post", {})
+        overnight = curr.get("overnight", {})
         if reg.get("start") and reg.get("end") and reg["start"] < reg["end"]:
             if reg["start"] <= now_ts < reg["end"]:
                 return "open", "盤中交易", hours_desc
@@ -72,21 +80,28 @@ def evaluate_market_session(
                 return "pre", "盤前交易", hours_desc
             if post.get("start") and post.get("end") and post["start"] <= now_ts < post["end"]:
                 return "post", "盤後交易", hours_desc
+            if overnight.get("start") and overnight.get("end") and overnight["start"] <= now_ts < overnight["end"]:
+                return "overnight", "夜盤交易", hours_desc
 
-        if dt.weekday() >= 5:
+        wd = dt.weekday()
+        mins = dt.hour * 60 + dt.minute
+
+        # 美股 23/5 週末休市：美東週五 20:00 ~ 週日 21:00
+        if wd == 5 or (wd == 4 and mins >= 20 * 60) or (wd == 6 and mins < 21 * 60):
             return "weekend", "週末休市", hours_desc
 
-        mins = dt.hour * 60 + dt.minute
+        # 每日固定系統維護休市：美東 20:00 ~ 21:00
+        if 20 * 60 <= mins < 21 * 60:
+            return "closed", "維護休市", hours_desc
+
+        # 美股 23/5 新增夜盤：美東 21:00 ~ 次日 04:00
+        if mins >= 21 * 60 or mins < 4 * 60:
+            return "overnight", "夜盤交易", hours_desc
         if 4 * 60 <= mins < 9 * 60 + 30:
             return "pre", "盤前交易", hours_desc
-        elif 9 * 60 + 30 <= mins < 16 * 60:
+        if 9 * 60 + 30 <= mins < 16 * 60:
             return "open", "盤中交易", hours_desc
-        elif 16 * 60 <= mins < 20 * 60:
-            return "post", "盤後交易", hours_desc
-        elif mins >= 16 * 60:
-            return "closed", "已收盤", hours_desc
-        else:
-            return "closed", "未開盤", hours_desc
+        return "post", "盤後交易", hours_desc
 
     elif symbol == "^N225":
         try:
@@ -131,6 +146,32 @@ def evaluate_market_session(
             return "closed", "已收盤", hours_desc
 
     return "closed", "休市中", ""
+
+def _extract_points_and_timestamps(timestamps: Any, closes: Any) -> tuple[list[float], list[int]]:
+    """將 Yahoo 分時走勢的 timestamp 與 close 陣列過濾無效值並維持 1:1 對齊"""
+    if not isinstance(closes, list):
+        return [], []
+    has_ts = isinstance(timestamps, list) and len(timestamps) == len(closes)
+    valid_pts: list[float] = []
+    valid_ts: list[int] = []
+    for idx, c in enumerate(closes):
+        if c is None or (isinstance(c, str) and c in ("-", "--", "")):
+            continue
+        val = round(safe_float(c), 2)
+        if val <= 0:
+            continue
+        valid_pts.append(val)
+        if has_ts:
+            t_raw = timestamps[idx]
+            try:
+                if t_raw is not None:
+                    valid_ts.append(int(t_raw))
+            except (TypeError, ValueError):
+                pass
+    if len(valid_ts) != len(valid_pts):
+        valid_ts = []
+    return valid_pts, valid_ts
+
 
 class YahooMarketService:
     def __init__(self):
@@ -208,11 +249,8 @@ class YahooMarketService:
                     quote = idx.get("quote", {})
                     quotes_list = idx.get("indicators", {}).get("quote", [{}])[0]
                     closes = quotes_list.get("close") or []
-                    valid_pts = [
-                        round(safe_float(c), 2)
-                        for c in closes
-                        if c is not None and not (isinstance(c, str) and c in ("-", "--", ""))
-                    ]
+                    timestamps = idx.get("timestamp") or []
+                    valid_pts, valid_ts = _extract_points_and_timestamps(timestamps, closes)
 
                     tw_result[key] = {
                         "code": "IX0001" if key == "TSE" else "IX0043",
@@ -226,6 +264,7 @@ class YahooMarketService:
                         "changePercent": safe_float(quote.get("changePercent")),
                         "turnoverM": quote.get("turnoverM"),
                         "points": valid_pts,
+                        "pointTimestamps": valid_ts,
                         "marketStatus": quote.get("marketStatus"),
                     }
                 except Exception as e:
@@ -283,6 +322,7 @@ class YahooMarketService:
 
                     price = get_num("price")
                     if price > 0:
+                        txf_pts, txf_ts = self._fetch_txf_intraday_sync(headers)
                         tw_result["TXF"] = {
                             "code": "WTX&",
                             "name": "台指近（全）",
@@ -295,7 +335,8 @@ class YahooMarketService:
                             "changePercent": get_num("changePercent"),
                             "volume": vol,
                             "volumeText": f"{vol:,} 口",
-                            "points": [],
+                            "points": txf_pts,
+                            "pointTimestamps": txf_ts,
                             "marketStatus": q_data.get("marketStatus"),
                         }
                     break
@@ -381,12 +422,15 @@ class YahooMarketService:
         us_open = any(item.get("marketStatus") == "open" for item in us_list)
         us_pre = any(item.get("marketStatus") == "pre" for item in us_list)
         us_post = any(item.get("marketStatus") == "post" for item in us_list)
+        us_overnight = any(item.get("marketStatus") == "overnight" for item in us_list)
         us_weekend = all(item.get("marketStatus") == "weekend" for item in us_list) if us_list else False
         us_summary_label = (
             "盤中交易" if us_open else (
                 "盤前交易" if us_pre else (
                     "盤後交易" if us_post else (
-                        "週末休市" if us_weekend else "已收盤"
+                        "夜盤交易" if us_overnight else (
+                            "週末休市" if us_weekend else "維護休市"
+                        )
                     )
                 )
             )
@@ -413,9 +457,9 @@ class YahooMarketService:
             "marketSummary": {
                 "us": {
                     "isOpen": us_open,
-                    "status": "open" if us_open else ("pre" if us_pre else ("post" if us_post else ("weekend" if us_weekend else "closed"))),
+                    "status": "open" if us_open else ("pre" if us_pre else ("post" if us_post else ("overnight" if us_overnight else ("weekend" if us_weekend else "closed")))),
                     "label": us_summary_label,
-                    "hours": "台北 21:30~04:00 (夏令) / 22:30~05:00 (冬令)",
+                    "hours": "台北 21:30~04:00 (夏令正規) / 22:30~05:00 (冬令正規) ｜ 23/5 全天候 (每日維護 1 小時)",
                 },
                 "asia": {
                     "isOpen": asia_open,
@@ -427,6 +471,24 @@ class YahooMarketService:
         }
 
         return tw_result, global_result
+
+    def _fetch_txf_intraday_sync(self, headers: dict[str, str]) -> tuple[list[float], list[int]]:
+        """向 Yahoo Finance 圖表 API 抓取台指期近一 (WTX&) 當日 1 分鐘真實分時走勢與時間戳"""
+        url = "https://tw.stock.yahoo.com/_td-stock/api/resource/FinanceChartService.ApacLibraCharts;symbols=%5B%22WTX%26%22%5D;type=tick"
+        try:
+            resp = requests.get(url, headers=headers, timeout=6)
+            if resp.status_code != 200:
+                return [], []
+            payload = resp.json()
+            if not isinstance(payload, list) or not payload:
+                return [], []
+            chart = payload[0].get("chart", {})
+            timestamps = chart.get("timestamp") or []
+            closes = chart.get("indicators", {}).get("quote", [{}])[0].get("close") or []
+            return _extract_points_and_timestamps(timestamps, closes)
+        except Exception as e:
+            logger.debug(f"TXF intraday chart fetch fallback: {e}")
+            return [], []
 
     def get_global_indices(self) -> dict[str, Any]:
         """取得快取的國際指數（包含台股三大指數、美股主要指數、亞股日韓）"""
@@ -483,25 +545,36 @@ class YahooMarketService:
                     if info.get("volume"):
                         target["volumeAmount"] = info["volume"]
 
-                    pts = target.setdefault("points", [])
-                    if not pts:
-                        o = target.get("open") or target["price"]
-                        h = target.get("high") or target["price"]
-                        l = target.get("low") or target["price"]
-                        p = target["price"]
-                        if p >= o:
-                            seed = [o, (o + l) / 2, l, (l + h) / 2, h, (h + p) / 2, p]
-                        else:
-                            seed = [o, (o + h) / 2, h, (h + l) / 2, l, (l + p) / 2, p]
-                        target["points"] = [round(x, 2) for x in seed if x > 0]
-                    elif pts[-1] != target["price"]:
-                        pts.append(round(target["price"], 2))
-                        if len(pts) > 500:
-                            target["points"] = pts[-500:]
+                    if info.get("points"):
+                        target["points"] = info["points"]
+                        target["pointTimestamps"] = info.get("pointTimestamps", [])
+                    else:
+                        pts = target.setdefault("points", [])
+                        ts_list = target.setdefault("pointTimestamps", [])
+                        if not pts:
+                            o = target.get("open") or target["price"]
+                            h = target.get("high") or target["price"]
+                            l = target.get("low") or target["price"]
+                            p = target["price"]
+                            if p >= o:
+                                seed = [o, (o + l) / 2, l, (l + h) / 2, h, (h + p) / 2, p]
+                            else:
+                                seed = [o, (o + h) / 2, h, (h + l) / 2, l, (l + p) / 2, p]
+                            target["points"] = [round(x, 2) for x in seed if x > 0]
+                            target["pointTimestamps"] = []
+                        elif pts[-1] != target["price"]:
+                            pts.append(round(target["price"], 2))
+                            if len(ts_list) == len(pts) - 1:
+                                ts_list.append(int(time.time()))
+                            if len(pts) > 500:
+                                target["points"] = pts[-500:]
+                                if len(ts_list) > 500:
+                                    target["pointTimestamps"] = ts_list[-500:]
                     updated = True
                 else:
                     if info.get("points"):
                         target["points"] = info["points"]
+                        target["pointTimestamps"] = info.get("pointTimestamps", [])
                         updated = True
 
                     if not target.get("price") or target["price"] == 0.0:
@@ -553,20 +626,27 @@ class YahooMarketService:
                 pass
 
     async def _loop(self):
-        """定期背景同步當日走勢折線圖點位 (交易時段每 30 秒，週末或離峰空檔每 2 分鐘)"""
+        """定期背景同步當日走勢折線圖點位 (交易時段每 30 秒，週末完全休市每 2 分鐘)"""
         logger.info("YahooMarketService background loop started.")
         while self._running:
             try:
-                # 判斷是否處於交易時段 (台股現貨 08:30~13:45 或 夜盤期貨/歐美股市 15:00~翌日 05:00)
+                # 判斷是否處於台股與美股 23/5 皆休市的週末時段
                 from datetime import timedelta
-                now_tw = datetime.now(timezone(timedelta(hours=8)))
+                now_utc = datetime.now(timezone.utc)
+                now_tw = now_utc.astimezone(timezone(timedelta(hours=8)))
                 weekday = now_tw.weekday()
                 hm = now_tw.hour * 60 + now_tw.minute
-                # 週六 05:00 後至週一 08:30 前完全休市
-                is_weekend = (weekday == 5 and hm >= 5 * 60) or (weekday == 6) or (weekday == 0 and hm < 8 * 60 + 30)
-                # 平日換盤空檔 (05:00~08:30, 13:45~14:50)
-                is_break = (5 * 60 <= hm < 8 * 60 + 30) or (13 * 60 + 45 <= hm < 14 * 60 + 50)
-                interval = 120.0 if (is_weekend or is_break) else 30.0
+                is_tw_weekend = (weekday == 5 and hm >= 5 * 60) or (weekday == 6) or (weekday == 0 and hm < 8 * 60 + 30)
+
+                try:
+                    us_dt = now_utc.astimezone(ZoneInfo("America/New_York"))
+                except Exception:
+                    us_dt = now_utc
+                us_wd = us_dt.weekday()
+                us_hm = us_dt.hour * 60 + us_dt.minute
+                is_us_weekend = us_wd == 5 or (us_wd == 4 and us_hm >= 20 * 60) or (us_wd == 6 and us_hm < 21 * 60)
+
+                interval = 120.0 if (is_tw_weekend and is_us_weekend) else 30.0
 
                 await asyncio.sleep(interval)
                 await self.update_indices_once()

@@ -12,6 +12,30 @@ export function getTwseTickSize(price: number): number {
 }
 
 /**
+ * 依台股升降單位加減一檔（含跨級距邊界處理，如 1000 往下為 999、500 往下為 499.5）
+ */
+export function stepTwsePrice(price: number, direction: 1 | -1): number {
+  if (!price || price <= 0) {
+    return 0.01;
+  }
+  if (direction === 1) {
+    const tick = getTwseTickSize(price);
+    const nextSteps = Math.floor((price + 1e-7) / tick) + 1;
+    return Math.round(nextSteps * tick * 100) / 100;
+  }
+  const tick = getTwseTickSize(Math.max(0.01, price - 1e-4));
+  const prevSteps = Math.ceil((price - 1e-7) / tick) - 1;
+  const nextVal = Math.round(prevSteps * tick * 100) / 100;
+  return nextVal >= 0.01 ? nextVal : 0.01;
+}
+
+export function formatTwseTick(tick: number): string {
+  if (tick >= 1) return tick.toFixed(0);
+  if (tick >= 0.1) return tick.toFixed(1);
+  return tick.toFixed(2);
+}
+
+/**
  * 計算台股標準漲停價：
  * 昨收基準價 * 1.10，未滿升降單位全部無條件捨去，且漲幅不得超過 10%
  */

@@ -1302,7 +1302,7 @@ def invalidate_ma_summary_cache(code: Optional[str] = None) -> None:
 
 
 def get_stock_ma_summary(code: str) -> Optional[dict]:
-    """獲取個股/ETF MA5, MA10, MA20 與近 19 日收盤價快取，供即時均線指標比對 (快取 300 秒)"""
+    """獲取個股/ETF MA5, MA10, MA20, MA60 與近 59 日收盤價快取，供即時均線指標比對 (快取 300 秒)"""
     from backend.app.settings import settings
     now_ts = time.time()
     if code in _ma_cache:
@@ -1320,9 +1320,9 @@ def get_stock_ma_summary(code: str) -> Optional[dict]:
     if settings.USE_KLINE_DB_PIPELINE:
         from datetime import timezone as _tz, timedelta as _td
         today_tw = datetime.now(_tz(_td(hours=8))).strftime("%Y-%m-%d")
-        recent_closes = [b.close for b in bars if b.date < today_tw][-19:]
+        recent_closes = [b.close for b in bars if b.date < today_tw][-59:]
     else:
-        recent_closes = [b.close for b in bars[-19:]]
+        recent_closes = [b.close for b in bars[-59:]]
 
     summary = {
         "code": code,
@@ -1330,6 +1330,7 @@ def get_stock_ma_summary(code: str) -> Optional[dict]:
         "ma5": last_bar.ma5,
         "ma10": last_bar.ma10,
         "ma20": last_bar.ma20,
+        "ma60": last_bar.ma60,
         "lastClose": last_bar.close,
         "recentCloses": recent_closes,
     }
@@ -2037,13 +2038,28 @@ def _query_kline_db_pipeline(
     else:
         backfill_status = "ready" if kline_bars else "queued"
 
-    # Non-lite 1d: attach institutional, margin (enriched), and holders from StockCenter HTML/TWSE cache
+    # Non-lite: attach daily institutional, margin (enriched), and holders regardless of 1d/60m interval
     inst_data: list[InstitutionalFlowItem] = []
     margin_data: list[MarginFlowItem] = []
     holder_data: list[HolderFlowItem] = []
-    if not lite and interval == "1d":
+    if not lite:
         try:
-            inst_data, margin_data, holder_data = _load_chips_margin_holders_for_pipeline(canon, kline_bars)
+            daily_bars_for_margin = kline_bars
+            if interval != "1d":
+                daily_rows = get_daily_bars(canon)
+                daily_bars_for_margin = [
+                    KlineBar(
+                        date=r["bar_date"],
+                        open=float(r["open"]),
+                        high=float(r["high"]),
+                        low=float(r["low"]),
+                        close=float(r["close"]),
+                        volume=float(r["volume"]),
+                    )
+                    for r in daily_rows
+                    if r.get("bar_date")
+                ]
+            inst_data, margin_data, holder_data = _load_chips_margin_holders_for_pipeline(canon, daily_bars_for_margin)
         except Exception as exc:
             logger.debug(f"Optional chips/margin/holders load failed for {canon}: {exc}")
 

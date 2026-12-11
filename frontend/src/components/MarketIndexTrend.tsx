@@ -1,5 +1,6 @@
-import React, { useId, useMemo } from 'react';
+import React, { useId, useMemo, useRef, useState } from 'react';
 import type { MarketIndexState } from '../types';
+import { buildIndexTimelineLayout } from '../utils/indexTimeline';
 
 interface MarketIndexTrendProps {
   quote: MarketIndexState;
@@ -13,6 +14,8 @@ export const MarketIndexTrend: React.FC<MarketIndexTrendProps> = ({
   height = 32,
 }) => {
   const uid = useId().replace(/:/g, '');
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const z = typeof quote.price === 'number' && Number.isFinite(quote.price) && quote.price > 0 ? quote.price : null;
   const y = typeof quote.reference === 'number' && Number.isFinite(quote.reference) && quote.reference > 0
@@ -27,13 +30,21 @@ export const MarketIndexTrend: React.FC<MarketIndexTrendProps> = ({
     ? quote.low
     : (y !== null && o !== null && z !== null ? Math.min(y, o, z) : z);
 
-  // 整理走勢點位陣列
-  const rawPoints = useMemo(() => {
+  // 整理走勢點位與時間戳陣列
+  const { rawPoints, rawTimestamps } = useMemo(() => {
     const list: number[] = [];
+    const tsList: number[] = [];
+    const srcTs = Array.isArray(quote.pointTimestamps) ? quote.pointTimestamps : [];
+    const hasMatchingTs = Array.isArray(quote.points) && srcTs.length === quote.points.length;
+
     if (Array.isArray(quote.points) && quote.points.length > 0) {
-      for (const p of quote.points) {
+      for (let i = 0; i < quote.points.length; i++) {
+        const p = quote.points[i];
         if (typeof p === 'number' && Number.isFinite(p) && p > 0) {
           list.push(p);
+          if (hasMatchingTs && typeof srcTs[i] === 'number' && Number.isFinite(srcTs[i]) && srcTs[i] > 0) {
+            tsList.push(srcTs[i]);
+          }
         }
       }
     }
@@ -57,13 +68,17 @@ export const MarketIndexTrend: React.FC<MarketIndexTrendProps> = ({
         }
         list.push(z);
       }
+      return { rawPoints: list, rawTimestamps: [] as number[] };
     } else if (z !== null) {
       // 確保最後一個點位精準貼齊即時現價
       list[list.length - 1] = z;
     }
 
-    return list;
-  }, [quote.points, z, o, h, l]);
+    return {
+      rawPoints: list,
+      rawTimestamps: tsList.length === list.length ? tsList : ([] as number[]),
+    };
+  }, [quote.points, quote.pointTimestamps, z, o, h, l]);
 
   if (y === null || z === null || rawPoints.length < 2) {
     return null;
@@ -97,11 +112,14 @@ export const MarketIndexTrend: React.FC<MarketIndexTrendProps> = ({
 
   const baseY = Math.max(padTop, Math.min(H - padBottom, getY(y)));
   const totalPts = rawPoints.length;
+  const timeline = buildIndexTimelineLayout(quote.code, rawPoints, rawTimestamps);
+  const padX = 2;
+  const usableW = W - padX * 2;
 
-  // 產生 SVG 折線點座標
-  const coords: Array<[number, number]> = rawPoints.map((pt, i) => {
-    const x = (i / (totalPts - 1)) * (W - 4) + 2;
-    const cy = getY(pt);
+  // 產生 SVG 折線點座標（依固定交易時段對齊 X 軸）
+  const coords: Array<[number, number]> = timeline.points.map((pt) => {
+    const x = padX + pt.ratio * usableW;
+    const cy = getY(pt.price);
     return [Math.round(x * 10) / 10, Math.round(cy * 10) / 10];
   });
 
@@ -147,14 +165,41 @@ export const MarketIndexTrend: React.FC<MarketIndexTrendProps> = ({
 
   const tooltip = `${quote.name || quote.code} 當日分時走勢\n現價: ${fmt(z)} (${chg >= 0 ? '+' : ''}${fmt(chg)}, ${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)\n昨收基準: ${fmt(y)}\n開盤: ${o !== null ? fmt(o) : '-'}\n最高: ${h !== null ? fmt(h) : '-'}\n最低: ${l !== null ? fmt(l) : '-'}\n累積分時: ${totalPts} 點`;
 
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg || timeline.points.length === 0) return;
+    const rect = svg.getBoundingClientRect();
+    const relX = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * W;
+    const targetRatio = Math.max(0, Math.min(1, (relX - padX) / Math.max(usableW, 1)));
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < timeline.points.length; i++) {
+      const dist = Math.abs(timeline.points[i].ratio - targetRatio);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    setHoverIdx(bestIdx);
+  };
+
+  const activeHoverPt = hoverIdx !== null ? timeline.points[hoverIdx] : null;
+  const activeHoverCoord = hoverIdx !== null ? coords[hoverIdx] : null;
+
   return (
-    <div className="yahoo-sparkline-widget" title={tooltip}>
+    <div
+      className="yahoo-sparkline-widget"
+      title={tooltip}
+      onMouseLeave={() => setHoverIdx(null)}
+    >
       <svg
+        ref={svgRef}
         className="yahoo-sparkline-svg"
         viewBox={`0 0 ${W} ${H}`}
         width={W}
         height={H}
         aria-hidden="true"
+        onMouseMove={handleMouseMove}
       >
         <defs>
           {/* 上半部：高於昨收的紅色漸層 */}
@@ -179,6 +224,24 @@ export const MarketIndexTrend: React.FC<MarketIndexTrendProps> = ({
             <rect x="0" y={baseY} width={W} height={H - baseY} />
           </clipPath>
         </defs>
+
+        {/* 整點垂直虛線格線 */}
+        {timeline.ticks.map((tick) => {
+          const tx = Math.round((padX + tick.ratio * usableW) * 10) / 10;
+          return (
+            <line
+              key={tick.label}
+              x1={tx}
+              y1={padTop}
+              x2={tx}
+              y2={H - padBottom}
+              stroke="var(--border-color, #94a3b8)"
+              strokeDasharray="1.5,2"
+              strokeWidth="0.7"
+              opacity="0.45"
+            />
+          );
+        })}
 
         {/* 昨收基準水平線 (灰色虛線) */}
         <line
@@ -227,7 +290,36 @@ export const MarketIndexTrend: React.FC<MarketIndexTrendProps> = ({
           stroke="var(--bg-card, #ffffff)"
           strokeWidth="1"
         />
+
+        {/* 滑鼠懸停準星與點位 */}
+        {activeHoverCoord && (
+          <>
+            <line
+              x1={activeHoverCoord[0]}
+              y1={padTop}
+              x2={activeHoverCoord[0]}
+              y2={H - padBottom}
+              stroke="var(--text-secondary, #94a3b8)"
+              strokeWidth="0.8"
+              opacity="0.75"
+            />
+            <circle
+              cx={activeHoverCoord[0]}
+              cy={activeHoverCoord[1]}
+              r="2.4"
+              fill={activeHoverPt && activeHoverPt.price >= y ? '#ff5964' : '#22c55e'}
+              stroke="var(--bg-card, #ffffff)"
+              strokeWidth="1"
+            />
+          </>
+        )}
       </svg>
+      {activeHoverPt && (
+        <div className="sparkline-hover-tooltip">
+          {activeHoverPt.timeLabel ? `${activeHoverPt.timeLabel} · ` : ''}
+          {fmt(activeHoverPt.price)}
+        </div>
+      )}
     </div>
   );
 };

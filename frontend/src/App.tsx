@@ -17,7 +17,7 @@ import {
 } from './services/api';
 import { wsClient } from './services/websocket';
 import { Header } from './components/Header';
-import { QuickTrackerBar, type QuickTrackedStock } from './components/QuickTrackerBar';
+import { QuickTrackerBar, type QuickTrackedStock, type QuickTrackMode } from './components/QuickTrackerBar';
 import { GroupTabs } from './components/GroupTabs';
 import { QuoteTable } from './components/QuoteTable';
 import { CompactCardList } from './components/CompactCardList';
@@ -34,8 +34,9 @@ import { StockTrendModal } from './components/StockTrendModal';
 import { VaultDetailView } from './components/VaultDetailView';
 import { MobileNavBar, type MobileNavTab } from './components/MobileNavBar';
 import { DealToastContainer, type DealToastItem, type SmartToastItem } from './components/DealToastContainer';
-import { fetchForexUsdTwd } from './services/api';
-import type { ForexRateResponse } from './types';
+import { fetchForexUsdTwd, fetchTsmcSpread, refreshTsmcSpread } from './services/api';
+import type { ForexRateResponse, TsmcSpreadState } from './types';
+import { TsmcSpreadModal } from './components/TsmcSpreadModal';
 import { loadBootstrapCache, saveBootstrapCache } from './services/storageCache';
 import './App.css';
 
@@ -59,6 +60,9 @@ export const App: React.FC = () => {
   const [isGlobalIndicesModalOpen, setIsGlobalIndicesModalOpen] = useState(false);
   const [marketModalTab, setMarketModalTab] = useState<'all' | 'tw' | 'us' | 'asia'>('all');
   const [isUsdTwdModalOpen, setIsUsdTwdModalOpen] = useState(false);
+  const [isTsmcSpreadModalOpen, setIsTsmcSpreadModalOpen] = useState(false);
+  const [tsmcSpread, setTsmcSpread] = useState<TsmcSpreadState | null>(null);
+  const [isTsmcSpreadLoading, setIsTsmcSpreadLoading] = useState(false);
   const [selectedTrendStock, setSelectedTrendStock] = useState<{ code: string; name?: string } | null>(null);
   const [dealToasts, setDealToasts] = useState<DealToastItem[]>([]);
   const handleDismissDealToast = useCallback((id: string) => {
@@ -77,10 +81,25 @@ export const App: React.FC = () => {
     unit?: 'lot' | 'share';
     price?: number;
     qty?: number;
+    clearQty?: boolean;
+    useRealtimePrice?: boolean;
+    focusForm?: boolean;
+    focusOrders?: boolean;
     autoPromptConfirm?: boolean;
   } | null>(null);
   const [selectedChartCode, setSelectedChartCode] = useState<string | null>(null);
+  const [defaultKlineInterval, setDefaultKlineInterval] = useState<'1d' | '60m'>(() => {
+    return localStorage.getItem('stock_browser_default_kline_interval') === '60m' ? '60m' : '1d';
+  });
   const [klineBackfillSeq, setKlineBackfillSeq] = useState(0);
+
+  const handleToggleDefaultKlineInterval = () => {
+    setDefaultKlineInterval((prev) => {
+      const next = prev === '1d' ? '60m' : '1d';
+      localStorage.setItem('stock_browser_default_kline_interval', next);
+      return next;
+    });
+  };
   // 支援獨立新分頁直接開啟個股全螢幕技術分析走勢圖 (?chart=2330 或 ?stock=2330)
   const [standaloneChartCode, setStandaloneChartCode] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
@@ -248,6 +267,9 @@ export const App: React.FC = () => {
         if (data.marketIndices) {
           setMarketIndices(data.marketIndices);
         }
+        if (data.tsmcSpread) {
+          setTsmcSpread(data.tsmcSpread);
+        }
         if (data.marketCalendar) {
           setMarketCalendar(data.marketCalendar);
         }
@@ -294,10 +316,12 @@ export const App: React.FC = () => {
         if (msg.positions) setPositions(msg.positions);
         if (msg.wealthSummary) setWealthSummary(msg.wealthSummary);
         if (msg.marketIndices) setMarketIndices(msg.marketIndices);
+        if (msg.tsmcSpread) setTsmcSpread(msg.tsmcSpread);
         if (msg.upstream) setUpstream((prev) => ({ ...prev, ...msg.upstream }));
       } else if (msg.type === 'quote_delta') {
         if (msg.wealthSummary) setWealthSummary(msg.wealthSummary);
         if (msg.marketIndices) setMarketIndices(msg.marketIndices);
+        if (msg.tsmcSpread) setTsmcSpread(msg.tsmcSpread);
         if (msg.upstream) setUpstream((prev) => ({ ...prev, ...msg.upstream }));
 
         if (msg.quotes && msg.quotes.length > 0) {
@@ -738,17 +762,22 @@ export const App: React.FC = () => {
   }, [quickTrackToast]);
 
   const quickTrackedCodes = useMemo(
-    () => new Set(quickTrackedStocks.map((s) => s.code)),
+    () => new Set(quickTrackedStocks.filter((s) => (s.mode || 'quote') === 'quote').map((s) => s.code)),
     [quickTrackedStocks]
   );
 
-  const handleToggleQuickTrack = useCallback((code: string, name?: string, exchange?: string) => {
+  const quickTrackedVaultCodes = useMemo(
+    () => new Set(quickTrackedStocks.filter((s) => s.mode === 'vault').map((s) => s.code)),
+    [quickTrackedStocks]
+  );
+
+  const handleToggleQuickTrack = useCallback((code: string, name?: string, exchange?: string, mode: QuickTrackMode = 'quote') => {
     const cleanCode = code.trim().toUpperCase();
     setQuickTrackedStocks((prev) => {
-      const exists = prev.some((s) => s.code === cleanCode);
+      const exists = prev.some((s) => s.code === cleanCode && (s.mode || 'quote') === mode);
       if (exists) {
         // 取消追蹤：自快速追蹤區移除並自動遞補
-        return prev.filter((s) => s.code !== cleanCode);
+        return prev.filter((s) => !(s.code === cleanCode && (s.mode || 'quote') === mode));
       } else {
         // 新增追蹤：防呆檢查是否已達 8 檔上限
         if (prev.length >= 8) {
@@ -757,14 +786,26 @@ export const App: React.FC = () => {
         }
         const stockName = name || quotes[cleanCode]?.name || cleanCode;
         const stockExchange = exchange || quotes[cleanCode]?.exchange || 'TSE';
-        return [...prev, { code: cleanCode, name: stockName, exchange: stockExchange }];
+        return [...prev, { code: cleanCode, name: stockName, exchange: stockExchange, mode }];
       }
     });
   }, [quotes]);
 
-  const handleRemoveQuickTrack = useCallback((code: string) => {
+  const handleRemoveQuickTrack = useCallback((code: string, mode: QuickTrackMode = 'quote') => {
     const cleanCode = code.trim().toUpperCase();
-    setQuickTrackedStocks((prev) => prev.filter((s) => s.code !== cleanCode));
+    setQuickTrackedStocks((prev) => prev.filter((s) => !(s.code === cleanCode && (s.mode || 'quote') === mode)));
+  }, []);
+
+  const handleReorderQuickTrack = useCallback((fromIndex: number, toIndex: number) => {
+    setQuickTrackedStocks((prev) => {
+      if (fromIndex < 0 || fromIndex >= prev.length) return prev;
+      const targetIndex = Math.max(0, Math.min(prev.length - 1, toIndex));
+      if (fromIndex === targetIndex) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(targetIndex, 0, moved);
+      return next;
+    });
   }, []);
 
   // 移動排序
@@ -883,7 +924,7 @@ export const App: React.FC = () => {
   const handleClickSmartToast = useCallback((toast: SmartToastItem) => {
     setPendingOrderParams({
       action: 'sell',
-      unit: 'share',
+      unit: toast.unit === 'lot' ? 'lot' : 'share',
       qty: toast.quantity,
       price: toast.price,
     });
@@ -896,6 +937,57 @@ export const App: React.FC = () => {
     setDrawerTab('order');
     setIsDrawerOpen(true);
   }, []);
+
+  // 全域快捷鍵：Alt (Option) + 1/2 開啟財神筆快速下單區 (買進整股/零股)，Alt + 3 開啟今日交易單
+  useEffect(() => {
+    const handleGlobalOrderShortcut = (e: KeyboardEvent) => {
+      if (standaloneChartCode || isStandaloneVault || isVaultPasswordModalOpen) return;
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+
+      if (e.code === 'Digit3') {
+        e.preventDefault();
+        e.stopPropagation();
+
+        setPendingOrderParams({ focusOrders: true });
+        if (!isVaultAuthenticated()) {
+          setIsVaultPasswordModalOpen(true);
+          return;
+        }
+        setDrawerTab('order');
+        setIsDrawerOpen(true);
+        return;
+      }
+
+      const shortcutMap: Record<string, { action: 'buy' | 'sell'; unit: 'lot' | 'share' }> = {
+        Digit1: { action: 'buy', unit: 'lot' },
+        Digit2: { action: 'buy', unit: 'share' },
+      };
+      const matched = shortcutMap[e.code];
+      if (!matched) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      setPendingOrderParams({
+        action: matched.action,
+        unit: matched.unit,
+        clearQty: true,
+        useRealtimePrice: true,
+        focusForm: true,
+      });
+
+      if (!isVaultAuthenticated()) {
+        setIsVaultPasswordModalOpen(true);
+        return;
+      }
+
+      setDrawerTab('order');
+      setIsDrawerOpen(true);
+    };
+
+    window.addEventListener('keydown', handleGlobalOrderShortcut);
+    return () => window.removeEventListener('keydown', handleGlobalOrderShortcut);
+  }, [standaloneChartCode, isStandaloneVault, isVaultPasswordModalOpen]);
 
   // 定時載入 USD/TWD 即時匯率 (初始載入 + 每 30 秒輪詢)
   const loadForex = useCallback(async (force: boolean = false) => {
@@ -1007,6 +1099,7 @@ export const App: React.FC = () => {
           twMarketCalendar={marketCalendar}
           backfillTrigger={klineBackfillSeq}
           initialTab={initialTab}
+          defaultInterval={defaultKlineInterval}
         />
       </div>
     );
@@ -1038,9 +1131,11 @@ export const App: React.FC = () => {
         <QuickTrackerBar
           trackedStocks={quickTrackedStocks}
           quotes={quotes}
+          positions={positions}
           toastMessage={quickTrackToast}
           onDismissToast={() => setQuickTrackToast(null)}
           onRemoveTrack={handleRemoveQuickTrack}
+          onReorderTrack={handleReorderQuickTrack}
           onOpenOrder={handleOpenOrder}
         />
       )}
@@ -1070,6 +1165,8 @@ export const App: React.FC = () => {
         onOpenEditGroup={() => setModalState({ isOpen: true, mode: 'edit' })}
         onOpenCalendar={() => setIsCalendarModalOpen(true)}
         onOpenNews={() => setIsNewsModalOpen(true)}
+        defaultKlineInterval={defaultKlineInterval}
+        onToggleDefaultKlineInterval={handleToggleDefaultKlineInterval}
       />
 
       <GroupTabs
@@ -1098,7 +1195,10 @@ export const App: React.FC = () => {
         {isDrawerOpen && (
           <AssistantSidebar
             isOpen={isDrawerOpen}
-            onClose={() => setIsDrawerOpen(false)}
+            onClose={() => {
+              setIsDrawerOpen(false);
+              setPendingOrderParams(null);
+            }}
             activeTab={drawerTab}
             onChangeTab={(tab) => {
               if (tab === 'vault' && !isVaultAuthenticated()) {
@@ -1125,41 +1225,26 @@ export const App: React.FC = () => {
             }}
             onRefreshPositions={loadBootstrap}
             onReorderPositions={handleReorderPositions}
+            quickTrackedVaultCodes={quickTrackedVaultCodes}
+            onToggleQuickTrack={handleToggleQuickTrack}
+            onSelectStock={(code) => setSelectedChartCode(code)}
           />
         )}
 
         <div className="workspace-main">
           {/* 視圖切換列與市場損益資訊列 */}
           <div className={`view-mode-bar ${viewMode === 'card' ? 'view-mode-card' : 'view-mode-table'}`}>
-            <div className="view-mode-header-row">
-              <div className="view-mode-header-left">
-                <div className="view-mode-count">
-                  本組合共 <strong>{activeGroup?.items.length || 0}</strong> 檔商品
-                  {viewMode === 'card' && (
-                    <button
-                      type="button"
-                      className={`btn-reorder-toggle ${isReorderMode ? 'active' : ''}`}
-                      onClick={() => setIsReorderMode((prev) => !prev)}
-                      title={isReorderMode ? '完成排序並返回簡潔模式' : '切換排序整理模式'}
-                    >
-                      {isReorderMode ? '✓ 完成' : '⇅ 排序'}
-                    </button>
-                  )}
-                </div>
-                {twMarketBadge && (
-                  <div className="market-status-badge-container">
-                    <span
-                      className={`market-pulse-pill-badge ${twMarketBadge.badgeType}`}
-                      onClick={() => setIsCalendarModalOpen(true)}
-                      style={{ cursor: 'pointer' }}
-                      title="點擊查看台股市場開休市與交易日曆"
-                    >
-                      <span className="badge-dot" />
-                      {twMarketBadge.badgeLabel}
-                    </span>
-                  </div>
-                )}
-              </div>
+            <div className="view-mode-header-actions">
+              {viewMode === 'card' && (
+                <button
+                  type="button"
+                  className={`btn-reorder-toggle ${isReorderMode ? 'active' : ''}`}
+                  onClick={() => setIsReorderMode((prev) => !prev)}
+                  title={isReorderMode ? '完成排序並返回簡潔模式' : '切換排序整理模式'}
+                >
+                  {isReorderMode ? '✓ 完成' : '⇅ 排序'}
+                </button>
+              )}
               <div className="view-mode-toggle">
                 <span className="view-toggle-label">檢視模式：</span>
                 <div className="toggle-pill-group">
@@ -1185,7 +1270,7 @@ export const App: React.FC = () => {
               <div className="market-indices-summary">
                 {marketIndices.TSE && (
                   <div
-                    className="index-pill index-pill-clickable"
+                    className="index-pill index-pill-clickable index-pill-primary"
                     onClick={() => {
                       setMarketModalTab('tw');
                       setIsGlobalIndicesModalOpen(true);
@@ -1232,7 +1317,7 @@ export const App: React.FC = () => {
                 )}
                 {marketIndices.OTC && (
                   <div
-                    className="index-pill index-pill-clickable"
+                    className="index-pill index-pill-clickable index-pill-primary"
                     onClick={() => {
                       setMarketModalTab('tw');
                       setIsGlobalIndicesModalOpen(true);
@@ -1277,6 +1362,7 @@ export const App: React.FC = () => {
                     <MarketIndexTrend quote={marketIndices.OTC} />
                   </div>
                 )}
+                <div className="market-indices-row-break" aria-hidden="true" />
                 {marketIndices.TXF && marketIndices.TXF.price > 0 && (
                   <div
                     className="index-pill index-pill-clickable"
@@ -1324,6 +1410,76 @@ export const App: React.FC = () => {
                     <MarketIndexTrend quote={marketIndices.TXF} />
                   </div>
                 )}
+                <button
+                  className="index-pill btn-tsmc-spread"
+                  onClick={async () => {
+                    setIsTsmcSpreadModalOpen(true);
+                    if (!tsmcSpread || tsmcSpread.spread === null) {
+                      setIsTsmcSpreadLoading(true);
+                      try {
+                        const fresh = await fetchTsmcSpread(true);
+                        setTsmcSpread(fresh);
+                      } catch (e) {
+                        console.error('Failed to fetch TSMC spread:', e);
+                      } finally {
+                        setIsTsmcSpreadLoading(false);
+                      }
+                    }
+                  }}
+                  title="點擊查看台積電現貨(2330) vs 期貨(CDFR1) 價差分析與走勢"
+                >
+                  <span className="global-pill-icon">⚡</span>
+                  <span className="global-pill-title">
+                    台積期現{' '}
+                    {tsmcSpread?.spread !== null && tsmcSpread?.spread !== undefined ? (
+                      <span
+                        style={{
+                          fontWeight: 700,
+                          color:
+                            tsmcSpread.spread > 0
+                              ? 'var(--color-up, #dc2626)'
+                              : tsmcSpread.spread < 0
+                              ? 'var(--color-down, #16a34a)'
+                              : 'inherit',
+                        }}
+                      >
+                        {tsmcSpread.spread > 0 ? `+${tsmcSpread.spread.toFixed(1)}元` : `${tsmcSpread.spread.toFixed(1)}元`}
+                      </span>
+                    ) : (
+                      '--'
+                    )}
+                  </span>
+                  {tsmcSpread?.pillBadge && (
+                    <span
+                      style={{
+                        marginLeft: '4px',
+                        fontSize: '10px',
+                        fontWeight: 700,
+                        padding: '1px 6px',
+                        borderRadius: '999px',
+                        background:
+                          tsmcSpread.signalTone === 'up'
+                            ? 'rgba(220, 38, 38, 0.14)'
+                            : tsmcSpread.signalTone === 'down'
+                            ? 'rgba(22, 163, 74, 0.14)'
+                            : tsmcSpread.signalTone === 'warn'
+                            ? 'rgba(180, 83, 9, 0.15)'
+                            : 'rgba(148, 163, 184, 0.18)',
+                        color:
+                          tsmcSpread.signalTone === 'up'
+                            ? 'var(--color-up, #dc2626)'
+                            : tsmcSpread.signalTone === 'down'
+                            ? 'var(--color-down, #16a34a)'
+                            : tsmcSpread.signalTone === 'warn'
+                            ? 'var(--color-orange, #b45309)'
+                            : 'var(--text-muted)',
+                      }}
+                    >
+                      {tsmcSpread.pillBadge}
+                    </span>
+                  )}
+                  <span className="global-pill-arrow">›</span>
+                </button>
                 <button
                   className="index-pill btn-global-indices"
                   onClick={() => {
@@ -1456,12 +1612,15 @@ export const App: React.FC = () => {
         onClose={() => {
           setIsVaultPasswordModalOpen(false);
           setPendingOrderCode(null);
+          setPendingOrderParams(null);
         }}
         onSuccess={() => {
           setIsVaultPasswordModalOpen(false);
-          if (pendingOrderCode) {
-            setOrderTargetCode(pendingOrderCode);
-            setPendingOrderCode(null);
+          if (pendingOrderCode || pendingOrderParams) {
+            if (pendingOrderCode) {
+              setOrderTargetCode(pendingOrderCode);
+              setPendingOrderCode(null);
+            }
             setDrawerTab('order');
             setIsDrawerOpen(true);
           } else {
@@ -1489,6 +1648,7 @@ export const App: React.FC = () => {
         isChartLiveWindow={upstream.isChartLiveWindow}
         twMarketCalendar={marketCalendar}
         backfillTrigger={klineBackfillSeq}
+        defaultInterval={defaultKlineInterval}
       />
 
       <InvestmentCalendarModal
@@ -1518,6 +1678,24 @@ export const App: React.FC = () => {
         data={forexData}
         isLoading={isForexLoading}
         onRefresh={() => loadForex(true)}
+      />
+
+      <TsmcSpreadModal
+        isOpen={isTsmcSpreadModalOpen}
+        onClose={() => setIsTsmcSpreadModalOpen(false)}
+        data={tsmcSpread}
+        isLoading={isTsmcSpreadLoading}
+        onRefresh={async () => {
+          setIsTsmcSpreadLoading(true);
+          try {
+            const fresh = await refreshTsmcSpread();
+            setTsmcSpread(fresh);
+          } catch (e) {
+            console.error('Failed to refresh TSMC spread:', e);
+          } finally {
+            setIsTsmcSpreadLoading(false);
+          }
+        }}
       />
 
       <StockTrendModal

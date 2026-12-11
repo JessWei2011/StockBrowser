@@ -4,17 +4,37 @@ export interface RealtimeMaResult {
   ma5: number | null;
   ma10: number | null;
   ma20: number | null;
+  ma60: number | null;
   is5Up: boolean | null;
   is10Up: boolean | null;
   is20Up: boolean | null;
+  is60Up: boolean | null;
 }
 
 export interface SortedMaTag {
-  key: '5' | '10' | '20';
-  label: '5MA' | '10MA' | '20MA';
-  shortLabel: '5M' | '10M' | '20M';
+  key: '5' | '10' | '20' | '60';
+  label: '5MA' | '10MA' | '20MA' | '60MA';
+  shortLabel: '5M' | '10M' | '20M' | '60M';
   value: number | null;
   isUp: boolean | null;
+}
+
+function computeMa(
+  period: number,
+  staticMa: number | null | undefined,
+  recentCloses: number[] | undefined,
+  currP: number | null,
+  validP: boolean
+): number | null {
+  const needed = period - 1;
+  if (validP && Array.isArray(recentCloses) && recentCloses.length >= needed) {
+    const sumPrev = recentCloses.slice(-needed).reduce((acc, v) => acc + v, 0);
+    return Math.round(((sumPrev + currP!) / period) * 100) / 100;
+  }
+  if (staticMa !== undefined && staticMa !== null) {
+    return staticMa;
+  }
+  return null;
 }
 
 /**
@@ -34,63 +54,44 @@ export function getRealtimeMaIndicators(
       ma5: null,
       ma10: null,
       ma20: null,
+      ma60: null,
       is5Up: null,
       is10Up: null,
       is20Up: null,
+      is60Up: null,
     };
   }
 
   const recentCloses = ind.recentCloses;
-  const hasCloses = Array.isArray(recentCloses) && recentCloses.length > 0;
   const validP = currP !== null && currP !== undefined && currP > 0;
 
-  // 1. 5MA 計算：前 4 日收盤 + 今日現價
-  let ma5: number | null = null;
-  if (validP && hasCloses && recentCloses.length >= 4) {
-    const sum4 = recentCloses.slice(-4).reduce((acc, v) => acc + v, 0);
-    ma5 = Math.round(((sum4 + currP!) / 5) * 100) / 100;
-  } else if (ind.ma5 !== undefined && ind.ma5 !== null) {
-    ma5 = ind.ma5;
-  }
-
-  // 2. 10MA 計算：前 9 日收盤 + 今日現價
-  let ma10: number | null = null;
-  if (validP && hasCloses && recentCloses.length >= 9) {
-    const sum9 = recentCloses.slice(-9).reduce((acc, v) => acc + v, 0);
-    ma10 = Math.round(((sum9 + currP!) / 10) * 100) / 100;
-  } else if (ind.ma10 !== undefined && ind.ma10 !== null) {
-    ma10 = ind.ma10;
-  }
-
-  // 3. 20MA 計算：前 19 日收盤 + 今日現價
-  let ma20: number | null = null;
-  if (validP && hasCloses && recentCloses.length >= 19) {
-    const sum19 = recentCloses.slice(-19).reduce((acc, v) => acc + v, 0);
-    ma20 = Math.round(((sum19 + currP!) / 20) * 100) / 100;
-  } else if (ind.ma20 !== undefined && ind.ma20 !== null) {
-    ma20 = ind.ma20;
-  }
+  const ma5 = computeMa(5, ind.ma5, recentCloses, currP, validP);
+  const ma10 = computeMa(10, ind.ma10, recentCloses, currP, validP);
+  const ma20 = computeMa(20, ind.ma20, recentCloses, currP, validP);
+  const ma60 = computeMa(60, ind.ma60, recentCloses, currP, validP);
 
   const is5Up = validP && ma5 !== null ? currP! >= ma5 : null;
   const is10Up = validP && ma10 !== null ? currP! >= ma10 : null;
   const is20Up = validP && ma20 !== null ? currP! >= ma20 : null;
+  const is60Up = validP && ma60 !== null ? currP! >= ma60 : null;
 
-  return { ma5, ma10, ma20, is5Up, is10Up, is20Up };
+  return { ma5, ma10, ma20, ma60, is5Up, is10Up, is20Up, is60Up };
 }
 
 /**
- * 依即時均線數值由高到低排序（由左至右，例如 20MA > 5MA > 10MA 即排成 [20MA, 5MA, 10MA]），
+ * 依即時均線數值由高到低排序（由左至右，對齊 K 線由上而下的均線位置，例如 60MA > 20MA > 5MA > 10MA 即排成 [60MA, 20MA, 5MA, 10MA]），
  * 並維持各自「站上亮燈 / 跌破熄燈」狀態。
  */
 export function getSortedRealtimeMaTags(
   ind: StockMaSummary | undefined,
   currP: number | null
 ): SortedMaTag[] {
-  const { ma5, ma10, ma20, is5Up, is10Up, is20Up } = getRealtimeMaIndicators(ind, currP);
+  const { ma5, ma10, ma20, ma60, is5Up, is10Up, is20Up, is60Up } = getRealtimeMaIndicators(ind, currP);
   const items: SortedMaTag[] = [
     { key: '5', label: '5MA', shortLabel: '5M', value: ma5, isUp: is5Up },
     { key: '10', label: '10MA', shortLabel: '10M', value: ma10, isUp: is10Up },
     { key: '20', label: '20MA', shortLabel: '20M', value: ma20, isUp: is20Up },
+    { key: '60', label: '60MA', shortLabel: '60M', value: ma60, isUp: is60Up },
   ];
   return items.sort((a, b) => {
     if (a.value === null && b.value === null) return 0;

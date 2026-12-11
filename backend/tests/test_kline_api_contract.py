@@ -192,15 +192,14 @@ def test_kd60_monitor_60m_dmi_filter_and_state_eviction(tmp_path, monkeypatch):
 
     # 1. +DI >= -DI -> bullish
     assert kd60_monitor.evaluate_60m_dmi_bullish([{"dmi_pdi": 22.0, "dmi_ndi": 20.0}]) == (True, False)
-    # 2. Near golden cross (-DI - +DI <= 3.0 and narrowing) -> allow
+    # 2. Strict DMI: any -DI > +DI (even within 3.0 and narrowing) -> reject + evict
     assert kd60_monitor.evaluate_60m_dmi_bullish(
         [{"dmi_pdi": 18.0, "dmi_ndi": 23.0}, {"dmi_pdi": 20.0, "dmi_ndi": 22.0}]
-    ) == (True, False)
-    # 3. Within 3.0 but diverging -> reject
+    ) == (False, True)
     assert kd60_monitor.evaluate_60m_dmi_bullish(
         [{"dmi_pdi": 21.0, "dmi_ndi": 22.0}, {"dmi_pdi": 20.0, "dmi_ndi": 22.5}]
-    ) == (False, False)
-    # 4. Bearish (-DI - +DI > 3.0) -> reject + evict
+    ) == (False, True)
+    # 3. Bearish (-DI > +DI) -> reject + evict
     assert kd60_monitor.evaluate_60m_dmi_bullish([{"dmi_pdi": 15.0, "dmi_ndi": 25.0}]) == (False, True)
 
     # Mock state file & HTTP calls for sync_dynamic_zone
@@ -220,7 +219,7 @@ def test_kd60_monitor_60m_dmi_filter_and_state_eviction(tmp_path, monkeypatch):
     }
     golden_by_interval = {
         "60m": [{"code": "BULL_NEW"}, {"code": "DMI_BAD"}],
-        "1d": [],
+        "1d": [{"code": "WEAK1"}],
     }
     status_60m = {
         "WEAK1": {"kd_bearish": True, "dmi_ok": False, "dmi_bearish": False},
@@ -242,7 +241,9 @@ def test_kd60_monitor_60m_dmi_filter_and_state_eviction(tmp_path, monkeypatch):
     posted = [u for m, u in calls if m == "POST"]
     assert any("WEAK1" in u for u in deleted)
     assert not any("STRONG1" in u for u in deleted)
-    assert len(posted) == 1  # Only BULL_NEW added; DMI_BAD blocked
+    assert len(posted) == 1  # Only BULL_NEW added; DMI_BAD & WEAK1 (1d golden but 60m kd_bearish) blocked
+    assert kd60_monitor.evaluate_60m_dmi_bullish([{"dmi_pdi": 20.0, "dmi_ndi": 20.5}]) == (False, True)
+    assert kd60_monitor.evaluate_60m_dmi_bullish([{"dmi_pdi": 21.0, "dmi_ndi": 20.5}]) == (True, False)
 
 
 def test_divider_command_excluded_from_subscriptions(tmp_path, monkeypatch):
@@ -275,3 +276,45 @@ def test_divider_command_excluded_from_subscriptions(tmp_path, monkeypatch):
         assert not any(it.code == "/ASIC" for it in g1_items)
 
     asyncio.run(_run())
+
+
+def test_preopen_clear_dynamic_zone(tmp_path, monkeypatch):
+    import asyncio
+    import logging
+    from backend.app.repositories import db as repo_db
+    from backend.app.services.watchlist_service import watchlist_service
+
+    db_path = tmp_path / "dyn_clear.db"
+    monkeypatch.setattr(settings, "DB_PATH", db_path)
+
+    async def _run():
+        await repo_db.init_db()
+        dyn = await repo_db.create_group("動態區")
+        other = await repo_db.create_group("核心持股")
+        await repo_db.add_item_to_group(dyn.id, "2330", "台積電", "TSE", "STOCK")
+        await repo_db.add_item_to_group(other.id, "2330", "台積電", "TSE", "STOCK")
+
+        cleared = await watchlist_service.clear_dynamic_zone_if_exists()
+        assert cleared == 1
+        groups = await repo_db.get_all_groups()
+        dyn_after = next(g for g in groups if g.id == dyn.id)
+        other_after = next(g for g in groups if g.id == other.id)
+        assert len(dyn_after.items) == 0
+        assert len(other_after.items) == 1  # Other groups untouched
+
+    asyncio.run(_run())
+
+    # Also verify kd60_monitor.clear_dynamic_zone
+    saved_states = []
+    calls = []
+    monkeypatch.setattr(kd60_monitor, "save_dynamic_state", lambda s: saved_states.append(s))
+    monkeypatch.setattr(kd60_monitor, "request_json", lambda url, method="GET", body=None, timeout=10: calls.append((method, url)) or {})
+
+    kd60_monitor.clear_dynamic_zone(
+        "http://127.0.0.1:8000",
+        {"groups": [{"id": "g-dyn", "name": "動態區", "items": [{"code": "2330"}, {"code": "/ASIC"}]}]},
+        "2026-12-04",
+        logging.getLogger("test"),
+    )
+    assert len(calls) == 2 and all(m == "DELETE" for m, _ in calls)
+    assert saved_states == [{"_cleared_date": "2026-12-04"}]

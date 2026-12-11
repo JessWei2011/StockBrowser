@@ -7,6 +7,7 @@ from fastapi import WebSocket
 from backend.app.services.quote_store import quote_store, now_iso
 from backend.app.services.shioaji_adapter import shioaji_adapter, is_taiwan_market_open
 from backend.app.services.market_calendar_service import is_chart_live_window
+from backend.app.services.tsmc_spread_service import tsmc_spread_service
 
 logger = logging.getLogger("publisher")
 
@@ -113,17 +114,20 @@ class BatchPublisher:
                 server_ver, dirty_quotes = quote_store.get_dirty_quotes()
                 has_dirty_quotes = bool(dirty_quotes)
                 has_dirty_indices = getattr(shioaji_adapter, "indices_dirty", False)
+                has_dirty_tsmc = getattr(tsmc_spread_service, "dirty", False)
                 self._heartbeat_counter = getattr(self, "_heartbeat_counter", 0) + 1
                 should_send_heartbeat = (self._heartbeat_counter % 5 == 0)
 
-                if has_dirty_quotes or has_dirty_indices or should_send_heartbeat:
+                if has_dirty_quotes or has_dirty_indices or has_dirty_tsmc or should_send_heartbeat:
                     shioaji_adapter.indices_dirty = False
+                    tsmc_spread_service.dirty = False
                     delta_msg = {
                         "type": "quote_delta",
                         "serverVersion": server_ver,
                         "generatedAt": now_iso(),
                         "quotes": [q.model_dump() for q in dirty_quotes] if dirty_quotes else [],
                         "marketIndices": shioaji_adapter.market_indices,
+                        "tsmcSpread": tsmc_spread_service.get_state(),
                         "wealthSummary": shioaji_adapter.get_live_wealth_summary(),
                         "upstream": {
                             "connected": shioaji_adapter.is_connected,

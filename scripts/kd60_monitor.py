@@ -161,12 +161,12 @@ def is_etf(code: str) -> bool:
     return code.startswith("00")
 
 
-def evaluate_60m_dmi_bullish(kline: list[dict], near_gap: float = 3.0) -> tuple[bool, bool]:
+def evaluate_60m_dmi_bullish(kline: list[dict], near_gap: float = 0.0) -> tuple[bool, bool]:
     """
     評估 60 分 K 之 DMI 多空狀態：
     回傳 (dmi_ok, dmi_bearish)：
-    - dmi_ok: +DI >= -DI（已多頭排列），或即將金叉（-DI - +DI <= near_gap 且差距較前一根縮小中）
-    - dmi_bearish: -DI - +DI > near_gap（空方明顯佔優，供動態區移出判定，留 near_gap 緩衝防邊界震盪）
+    - dmi_ok: +DI >= -DI（多方佔優或平手）
+    - dmi_bearish: -DI > +DI（空方佔優，供動態區移出判定）
     """
     if not kline:
         return True, False
@@ -180,16 +180,15 @@ def evaluate_60m_dmi_bullish(kline: list[dict], near_gap: float = 3.0) -> tuple[
     if gap <= 0:
         return True, False
 
-    is_near_golden = False
-    if gap <= near_gap and len(kline) >= 2:
+    if near_gap > 0 and gap <= near_gap and len(kline) >= 2:
         prev = kline[-2]
         prev_pdi = prev.get("dmi_pdi")
         prev_ndi = prev.get("dmi_ndi")
         if prev_pdi is not None and prev_ndi is not None:
             prev_gap = float(prev_ndi) - float(prev_pdi)
-            is_near_golden = gap < prev_gap
+            return gap < prev_gap, False
 
-    return is_near_golden, gap > near_gap
+    return False, gap > near_gap
 
 
 def _analyze_stock_kd_and_state(
@@ -430,6 +429,44 @@ def save_dynamic_state(state: dict[str, dict]) -> None:
         pass
 
 
+def clear_dynamic_zone(
+    api_base: str,
+    bootstrap: dict,
+    today_str: str,
+    logger: logging.Logger,
+) -> None:
+    """於盤前（08:30 前）清空「動態區」舊名單並重設本地狀態，待 09:00 開盤後由監控自動加入。"""
+    target_grp = None
+    for grp in bootstrap.get("groups") or []:
+        if grp.get("name") == DYNAMIC_GROUP_NAME:
+            target_grp = grp
+            break
+    if not target_grp:
+        return
+
+    group_id = target_grp["id"]
+    items = target_grp.get("items") or []
+    removed = 0
+    for it in items:
+        code = str(it.get("code") or "").strip()
+        if not code:
+            continue
+        try:
+            url = (
+                f"{api_base}/api/v1/groups/{urllib.parse.quote(group_id)}/items/divider?code={urllib.parse.quote(code)}"
+                if code.startswith("/")
+                else f"{api_base}/api/v1/groups/{urllib.parse.quote(group_id)}/items/{urllib.parse.quote(code)}"
+            )
+            request_json(url, method="DELETE", timeout=10)
+            removed += 1
+        except Exception as e:
+            logger.warning(f"盤前清空「{DYNAMIC_GROUP_NAME}」{code} 失敗: {e}")
+
+    save_dynamic_state({"_cleared_date": today_str})
+    if removed:
+        logger.info(f"盤前已清空「{DYNAMIC_GROUP_NAME}」舊名單（共 {removed} 檔），等待 09:00 開盤後依條件自動加入。")
+
+
 def sync_dynamic_zone(
     api_base: str,
     bootstrap: dict,
@@ -440,8 +477,8 @@ def sync_dynamic_zone(
 ) -> None:
     """
     自動維護 StockBrowser「動態區」追蹤清單：
-    - 移除條件：任一週期 (60m / 1d) KD 死叉、60m 已處於 K < D 空頭、60m DMI 轉弱 (-DI - +DI > 3.0) 或已暫停訂閱。
-    - 加入條件：任一週期 KD 金叉 且 60m DMI 符合 (+DI >= -DI 或即將金叉)，並排除同輪死叉者。
+    - 移除條件：任一週期 (60m / 1d) KD 死叉、60m 已處於 K < D 空頭、60m DMI 轉弱 (-DI > +DI) 或已暫停訂閱。
+    - 加入條件：任一週期 KD 金叉 且 60m DMI 符合 (+DI >= -DI) 且未處於 60m KD 空頭，並排除同輪應移出者。
     - 依「雙金叉優先置頂，其次依最新觸發金叉時間由新到舊」重新排序。
     """
     target_grp = None
@@ -483,15 +520,19 @@ def sync_dynamic_zone(
             except Exception as e:
                 logger.warning(f"從「{DYNAMIC_GROUP_NAME}」移出 {code} 失敗: {e}")
 
-    # 2. 加入金叉個股（排除同輪同時死叉者，且須符合 60m DMI 多方或即將金叉條件）
+    # 2. 加入金叉個股（排除同輪應移出者，且須符合 60m DMI 多方且未處於 60m K<D 空頭）
     added: list[str] = []
     for interval in ("60m", "1d"):
         for item in golden_by_interval.get(interval) or []:
             code = str(item.get("code") or "").strip().upper()
-            if not code or code in death_codes:
+            if not code or code in to_remove or code in paused_set:
                 continue
             st_60m = state_map.get(code)
-            if st_60m and not st_60m.get("dmi_ok", True):
+            if st_60m and (
+                not st_60m.get("dmi_ok", True)
+                or st_60m.get("kd_bearish")
+                or st_60m.get("dmi_bearish")
+            ):
                 continue
             entry = state.get(code) or {"intervals": [], "last_ts": now_ts}
             intervals = set(entry.get("intervals") or [])
@@ -564,6 +605,26 @@ def scan_once(
         logger.warning(f"無法連線 StockBrowser ({api_base}): {e}")
         return []
 
+    today_str = now_tw.strftime("%Y-%m-%d")
+    hm_now = now_tw.hour * 60 + now_tw.minute
+    cal = bootstrap.get("marketCalendar") or {}
+    tw_cal = cal.get("tw") if isinstance(cal.get("tw"), dict) else cal
+    is_trading_day_today = (
+        now_tw.weekday() < 5
+        and tw_cal.get("badgeType") not in ("typhoon", "holiday", "weekend")
+        and tw_cal.get("isTradingDay") is not False
+    )
+
+    if not dry_run and is_trading_day_today:
+        dyn_state = load_dynamic_state()
+        if dyn_state.get("_cleared_date") != today_str and (hm_now < 9 * 60 or is_startup):
+            clear_dynamic_zone(api_base, bootstrap, today_str, logger)
+            # 重新取得最新 bootstrap 確保後續判斷使用清空後之名單
+            try:
+                bootstrap = fetch_json(f"{api_base}/api/v1/bootstrap", timeout=15)
+            except Exception:
+                pass
+
     is_open, reason = is_tw_market_open(now_tw, bootstrap)
     if not is_open and not force:
         logger.info(f"非掃描時段 ({reason})，略過本次掃描。")
@@ -614,6 +675,9 @@ def scan_once(
             if dedup_key not in sent_keys:
                 sent_keys.add(dedup_key)
                 if h["signal"] == "golden":
+                    if not status_60m_by_code.get(str(h["code"]).strip().upper(), {}).get("dmi_ok", True):
+                        logger.info(f"略過 {h['code']} {h['name']} Discord 金叉推薦（60m DMI 未符合多方或即將金叉條件）")
+                        continue
                     new_golden.append(h)
                 else:
                     new_death.append(h)

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import type { CalendarEvent, CalendarMonthData } from '../types';
-import { fetchCalendarMonth } from '../services/api';
+import { fetchCalendarMonth, calibrateCalendarEvents } from '../services/api';
 
 interface InvestmentCalendarModalProps {
   isOpen: boolean;
@@ -50,6 +50,8 @@ export const InvestmentCalendarModal: React.FC<InvestmentCalendarModalProps> = (
   const [calendarData, setCalendarData] = useState<CalendarMonthData | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
+  const [calibrationNotice, setCalibrationNotice] = useState<string | null>(null);
 
   // 手機專用檢視模式：'calendar' (月曆網格 + 當日明細) | 'list' (全月所有事件清單)
   const [mobileViewMode, setMobileViewMode] = useState<'calendar' | 'list'>('calendar');
@@ -85,6 +87,29 @@ export const InvestmentCalendarModal: React.FC<InvestmentCalendarModalProps> = (
       setError(err?.message || '讀取日曆事件失敗');
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleCalibrate = async () => {
+    if (isCalibrating) return;
+    setIsCalibrating(true);
+    setCalibrationNotice(null);
+    setError(null);
+    try {
+      const res = await calibrateCalendarEvents(3);
+      if (res.status === 'error') {
+        setError(res.error || '線上校正失敗');
+      } else {
+        const diffMsg = res.changes && res.changes.length > 0
+          ? `（已修正 ${res.changes.length} 項日期異動）`
+          : '（所有比對項目皆與官方一致）';
+        setCalibrationNotice(`✅ ${res.summary || `已線上查證更新 ${res.updatedCount} 筆`} ${diffMsg}`);
+        await loadData(currentYear, currentMonth);
+      }
+    } catch (err: any) {
+      setError(err?.message || '線上校正連線逾時');
+    } finally {
+      setIsCalibrating(false);
     }
   };
 
@@ -364,6 +389,16 @@ export const InvestmentCalendarModal: React.FC<InvestmentCalendarModalProps> = (
           </div>
 
           <div className="cal-header-actions">
+            <button
+              type="button"
+              className={`cal-calibrate-btn ${isCalibrating ? 'is-loading' : ''}`}
+              onClick={handleCalibrate}
+              disabled={isCalibrating}
+              title="使用 Google 搜尋比對未來 3 個月 FOMC、美國總經與展覽最新官方日期"
+            >
+              {isCalibrating ? '⏳ 校正中...' : '🔄 線上校正'}
+            </button>
+
             {/* 手機專用：切換「月曆」與「清單」檢視模式 */}
             <div className="cal-view-mode-toggle">
               <button
@@ -389,6 +424,18 @@ export const InvestmentCalendarModal: React.FC<InvestmentCalendarModalProps> = (
         </div>
 
         {/* 篩選切換列 */}
+        {calibrationNotice && (
+          <div className="cal-calibration-banner">
+            <span>{calibrationNotice}</span>
+            <button
+              type="button"
+              className="cal-calibration-close"
+              onClick={() => setCalibrationNotice(null)}
+            >
+              ✕
+            </button>
+          </div>
+        )}
         <div className="cal-filter-bar">
           <span className="cal-filter-label">類別篩選：</span>
           <button

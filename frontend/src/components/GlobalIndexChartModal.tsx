@@ -572,7 +572,6 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
     const hasVolumeData = kline.some((k: KlineBar) => (k.volume ?? 0) > 0);
     const hasMarketMargin = Boolean(
       (code === 'IX0001' || code === 'IX0043' || code === 'TSE' || code === '^TWII' || code === 'MKT01') &&
-        klineInterval === '1d' &&
         data.margin &&
         data.margin.length > 0
     );
@@ -734,13 +733,29 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
     const { pdiVals, ndiVals, adxVals } = getCalculatedDMI(kline);
     const volMa5 = getCalculatedVolumeMA(kline, 5);
 
-    const marginMap = new Map<string, { change: number; balance: number }>();
+    const marginByIso = new Map<string, { change: number; balance: number }>();
+    const marginByMd = new Map<string, { change: number; balance: number }>();
     if (data.margin && data.margin.length > 0) {
       for (const m of data.margin) {
-        marginMap.set(m.date, { change: m.margin_change, balance: m.margin_balance });
+        const item = { change: m.margin_change, balance: m.margin_balance };
+        if (m.date.length >= 10 && m.date[4] === '-') {
+          marginByIso.set(m.date.slice(0, 10), item);
+          marginByMd.set(m.date.slice(5, 10).replace('-', '/'), item);
+        } else {
+          marginByMd.set(m.date.slice(0, 5), item);
+        }
       }
     }
-    const alignedMargin = kline.map((k: KlineBar) => marginMap.get(k.date) ?? null);
+    const dayKeyOf = (d: string) => (d.length >= 10 && d[4] === '-' ? d.slice(0, 10) : d.slice(0, 5));
+    const lastIdxByDay = new Map<string, number>();
+    kline.forEach((k: KlineBar, idx: number) => {
+      lastIdxByDay.set(dayKeyOf(k.date), idx);
+    });
+    const alignedMargin = kline.map((k: KlineBar, idx: number) => {
+      const key = dayKeyOf(k.date);
+      if (lastIdxByDay.get(key) !== idx) return null;
+      return marginByIso.get(key) ?? marginByMd.get(key) ?? null;
+    });
 
     // 副圖系列
     if (effectiveSubIndicator === 'vol' && hasVolumeData) {
@@ -1235,7 +1250,11 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
     const nextStructKey = `${data.code}|${klineInterval}|${showMA}|${showBoll}|${subIndicator}|${kdPeriod}|${theme}|${kline.length}`;
     const shouldReplace = structKeyRef.current !== nextStructKey;
     structKeyRef.current = nextStructKey;
-    chart.setOption(option, shouldReplace);
+    if (shouldReplace) {
+      chart.setOption({ ...option, animation: false }, true);
+    } else {
+      chart.setOption({ animation: false, xAxis: option.xAxis, series: option.series }, false);
+    }
 
     const dom = mainChartRef.current;
     let badgeRafId: number | null = null;
@@ -1490,7 +1509,6 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
                 DMI 趨向
               </button>
               {(code === 'IX0001' || code === 'TSE' || code === '^TWII' || code === 'MKT01') &&
-                klineInterval === '1d' &&
                 (data?.margin?.length ?? 0) > 0 && (
                   <button
                     type="button"
@@ -1557,7 +1575,7 @@ export const GlobalIndexChartModal: React.FC<GlobalIndexChartModalProps> = ({
               <span style={{ color: '#E040FB', fontWeight: 700, marginLeft: '6px' }}>◆ ADX (強度)</span>
             </span>
           )}
-          {subIndicator === 'margin' && klineInterval === '1d' && (
+          {subIndicator === 'margin' && (
             <span className="legend-item legend-sub-margin" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', marginLeft: '10px', borderLeft: '1px solid rgba(148, 163, 184, 0.3)', paddingLeft: '10px' }}>
               <span style={{ color: '#ef4444', fontWeight: 700 }}>■ 融資增加 (億)</span>
               <span style={{ color: '#10b981', fontWeight: 700, marginLeft: '4px' }}>■ 融資減少 (億)</span>

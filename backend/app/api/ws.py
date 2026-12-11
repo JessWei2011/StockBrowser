@@ -6,6 +6,7 @@ from backend.app.services.quote_store import quote_store, now_iso
 
 from backend.app.services.shioaji_adapter import shioaji_adapter, is_taiwan_market_open
 from backend.app.services.market_calendar_service import is_chart_live_window
+from backend.app.services.tsmc_spread_service import tsmc_spread_service
 
 logger = logging.getLogger("ws")
 router = APIRouter()
@@ -25,6 +26,7 @@ async def quotes_websocket(websocket: WebSocket):
         "positions": shioaji_adapter.get_positions_detail(),
         "wealthSummary": shioaji_adapter.get_live_wealth_summary(),
         "marketIndices": shioaji_adapter.market_indices,
+        "tsmcSpread": tsmc_spread_service.get_state(),
         "upstream": {
             "connected": shioaji_adapter.is_connected,
             "loggedIn": shioaji_adapter.is_logged_in,
