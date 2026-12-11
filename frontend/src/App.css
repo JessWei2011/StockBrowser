@@ -1311,6 +1311,21 @@ button, input, select, textarea {
   font-size: 13px;
 }
 
+/* 第二排膠囊統一高度與扁平視覺比例（對齊費波膠囊） */
+.btn-fib-levels {
+  height: 40px;
+  box-sizing: border-box;
+}
+
+.btn-tsmc-spread,
+.btn-global-indices,
+.btn-forex-usdtwd {
+  height: 40px;
+  padding: 0 14px;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
 /* ── 開休市膠囊通知標籤 (參照 TW_MARKET_HOLIDAY_DETECTION_GUIDE.md) ── */
 .market-pulse-pill-badge {
   display: inline-flex;

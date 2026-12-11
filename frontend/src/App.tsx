@@ -37,6 +37,7 @@ import { DealToastContainer, type DealToastItem, type SmartToastItem } from './c
 import { fetchForexUsdTwd, fetchTsmcSpread, refreshTsmcSpread } from './services/api';
 import type { ForexRateResponse, TsmcSpreadState } from './types';
 import { TsmcSpreadModal } from './components/TsmcSpreadModal';
+import { FibLevelsPill } from './components/FibLevelsPill';
 import { loadBootstrapCache, saveBootstrapCache } from './services/storageCache';
 import './App.css';
 
@@ -63,6 +64,8 @@ export const App: React.FC = () => {
   const [isTsmcSpreadModalOpen, setIsTsmcSpreadModalOpen] = useState(false);
   const [tsmcSpread, setTsmcSpread] = useState<TsmcSpreadState | null>(null);
   const [isTsmcSpreadLoading, setIsTsmcSpreadLoading] = useState(false);
+  const tsePillRef = useRef<HTMLDivElement | null>(null);
+  const [tsePillWidth, setTsePillWidth] = useState<number | null>(null);
   const [selectedTrendStock, setSelectedTrendStock] = useState<{ code: string; name?: string } | null>(null);
   const [dealToasts, setDealToasts] = useState<DealToastItem[]>([]);
   const handleDismissDealToast = useCallback((id: string) => {
@@ -143,6 +146,19 @@ export const App: React.FC = () => {
     returnPercent: number;
   } | null>(() => cachedBootstrap?.wealthSummary || null);
   const [marketIndices, setMarketIndices] = useState<Record<string, MarketIndexState> | null>(() => cachedBootstrap?.marketIndices || null);
+
+  useEffect(() => {
+    const el = tsePillRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const w = Math.round(el.getBoundingClientRect().width);
+      if (w > 0) setTsePillWidth(w);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [marketIndices?.TSE?.price]);
   const [indicators, setIndicators] = useState<Record<string, StockMaSummary>>(() => cachedBootstrap?.indicators || {});
   const [marketCalendar, setMarketCalendar] = useState<MarketCalendarStatus | null>(() => cachedBootstrap?.marketCalendar || null);
 
@@ -1270,6 +1286,7 @@ export const App: React.FC = () => {
               <div className="market-indices-summary">
                 {marketIndices.TSE && (
                   <div
+                    ref={tsePillRef}
                     className="index-pill index-pill-clickable index-pill-primary"
                     onClick={() => {
                       setMarketModalTab('tw');
@@ -1365,7 +1382,7 @@ export const App: React.FC = () => {
                 <div className="market-indices-row-break" aria-hidden="true" />
                 {marketIndices.TXF && marketIndices.TXF.price > 0 && (
                   <div
-                    className="index-pill index-pill-clickable"
+                    className="index-pill index-pill-clickable index-pill-primary"
                     onClick={() => {
                       setMarketModalTab('tw');
                       setIsGlobalIndicesModalOpen(true);
@@ -1410,6 +1427,8 @@ export const App: React.FC = () => {
                     <MarketIndexTrend quote={marketIndices.TXF} />
                   </div>
                 )}
+                {/* 費波納契黃金數字動態膠囊（第二排最左側對齊，寬度同步加權膠囊） */}
+                <FibLevelsPill tse={marketIndices.TSE} txf={marketIndices.TXF} matchWidth={tsePillWidth} />
                 <button
                   className="index-pill btn-tsmc-spread"
                   onClick={async () => {
