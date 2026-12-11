@@ -6,14 +6,14 @@ export interface FibLevelItem {
   value: number;
 }
 
-const STORAGE_KEY = 'stockbrowser_fib_levels_v1';
+const STORAGE_KEY = 'stockbrowser_fib_levels_v2';
 
 const DEFAULT_FIB_LEVELS: FibLevelItem[] = [
-  { ratio: '-0.000', value: 38304 },
   { ratio: '-0.191', value: 37752 },
   { ratio: '-0.382', value: 37200 },
   { ratio: '-0.500', value: 36860 },
   { ratio: '-0.618', value: 36519 },
+  { ratio: '-0.809', value: 35967 },
 ];
 
 function loadSavedLevels(): FibLevelItem[] {
@@ -102,6 +102,19 @@ export const FibLevelsPill: React.FC<FibLevelsPillProps> = ({ tse, txf, matchWid
   const handleOpenModal = () => {
     setDraftLevels(levels.map((l) => ({ ...l })));
     setIsModalOpen(true);
+  };
+
+  const handleAutoFillFromEnds = () => {
+    const vStart = Number(draftLevels[0]?.value);
+    const vEnd = Number(draftLevels[4]?.value);
+    if (!Number.isFinite(vStart) || !Number.isFinite(vEnd) || vStart === vEnd) return;
+    // 頭尾為 -0.191 與 -0.809（總距 0.618）
+    const fullUnit = (vStart - vEnd) / 0.618;
+    const next = [...draftLevels];
+    next[1] = { ...next[1], value: Math.round(vStart - fullUnit * 0.191) }; // -0.382
+    next[2] = { ...next[2], value: Math.round(vStart - fullUnit * 0.309) }; // -0.500
+    next[3] = { ...next[3], value: Math.round(vStart - fullUnit * 0.427) }; // -0.618
+    setDraftLevels(next);
   };
 
   const handleSave = () => {
@@ -344,22 +357,41 @@ export const FibLevelsPill: React.FC<FibLevelsPillProps> = ({ tse, txf, matchWid
               ))}
             </div>
 
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px' }}>
-              <button
-                type="button"
-                onClick={() => setDraftLevels(DEFAULT_FIB_LEVELS.map((l) => ({ ...l })))}
-                style={{
-                  padding: '6px 10px',
-                  borderRadius: '8px',
-                  border: '1px solid var(--border-color)',
-                  background: 'transparent',
-                  color: 'var(--text-muted)',
-                  fontSize: '12px',
-                  cursor: 'pointer',
-                }}
-              >
-                恢復預設值
-              </button>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '4px', gap: '8px', flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: '6px' }}>
+                <button
+                  type="button"
+                  onClick={() => setDraftLevels(DEFAULT_FIB_LEVELS.map((l) => ({ ...l })))}
+                  style={{
+                    padding: '6px 10px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-color)',
+                    background: 'transparent',
+                    color: 'var(--text-muted)',
+                    fontSize: '12px',
+                    cursor: 'pointer',
+                  }}
+                >
+                  恢復預設
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAutoFillFromEnds}
+                  title="依據第一格 (-0.191) 與最後一格 (-0.809) 自動推算中間三格"
+                  style={{
+                    padding: '6px 10px',
+                    borderRadius: '8px',
+                    border: '1px solid var(--border-color)',
+                    background: 'var(--bg-surface)',
+                    color: 'var(--text-main)',
+                    fontSize: '12px',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  ⚡ 依頭尾自動算中間
+                </button>
+              </div>
               <div style={{ display: 'flex', gap: '8px' }}>
                 <button
                   type="button"
