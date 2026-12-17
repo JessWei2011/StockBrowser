@@ -19,6 +19,7 @@ from backend.app.services.yahoo_market_service import yahoo_market_service
 from backend.app.services.smart_order_service import smart_order_service
 from backend.app.services.kline_backfill import kline_backfill
 from backend.app.services.tsmc_spread_service import tsmc_spread_service
+from backend.app.services.tse_est_volume_service import tse_est_volume_service
 from backend.app.api.rest import router as rest_router
 from backend.app.api.ws import router as ws_router
 
@@ -87,6 +88,9 @@ async def lifespan(app: FastAPI):
     # 8c. 啟動台積電期現價差監控服務 (日盤 08:45~13:35 自動訂閱 CDFR1，盤後自動退訂)
     await tsmc_spread_service.start()
 
+    # 8d. 啟動大盤預估成交量服務 (背景維護 IX0001 近 20 日 5 分鐘量能佔比曲線)
+    await tse_est_volume_service.start()
+
     # 9. 背景預熱所有自選股均線快取，加速首次 /api/v1/bootstrap 載入
     async def _prewarm_ma_cache():
         try:
@@ -109,6 +113,7 @@ async def lifespan(app: FastAPI):
     yield
     
     logger.info("Shutting down StockBrowser application...")
+    await tse_est_volume_service.stop()
     await tsmc_spread_service.stop()
     await kline_backfill.stop()
     await smart_order_service.stop()

@@ -43,6 +43,9 @@ class MarketIndexQuote(BaseModel):
     low: Optional[float] = None
     volumeText: Optional[str] = None
     volumeAmount: Optional[float] = None
+    estimatedVolumeAmount: Optional[float] = None
+    estimatedVolumeText: Optional[str] = None
+    estimatedVolumeTooltip: Optional[str] = None
 
 class StockPositionItem(BaseModel):
     code: str

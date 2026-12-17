@@ -71,6 +71,9 @@ export function loadBootstrapCache(): BootstrapCacheData | null {
             low: null,
             volumeText: null,
             volumeAmount: null,
+            estimatedVolumeAmount: null,
+            estimatedVolumeText: null,
+            estimatedVolumeTooltip: null,
             points: [],
             pointTimestamps: [],
           };

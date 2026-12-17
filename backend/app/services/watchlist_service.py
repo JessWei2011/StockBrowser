@@ -133,6 +133,7 @@ class WatchlistService:
     async def get_bootstrap_data(self) -> dict:
         from backend.app.services.announcement_service import announcement_service
         from backend.app.services.stock_chart_service import get_multiple_stocks_ma_summary
+        from backend.app.services.tse_est_volume_service import tse_est_volume_service
         
         # 每次前端載入 / 重新整理時，皆向永豐 API 索取最新持股動態，若有賣出持股立刻同步更新
         try:
@@ -155,7 +156,9 @@ class WatchlistService:
             "announcements": announcement_service.get_all_announcements(),
             "wealthSummary": shioaji_adapter.get_live_wealth_summary(),
             "positions": shioaji_adapter.get_positions_detail(),
-            "marketIndices": shioaji_adapter.market_indices,
+            "marketIndices": tse_est_volume_service.enrich_market_indices(
+                shioaji_adapter.market_indices
+            ),
             "tsmcSpread": tsmc_spread_service.get_state(),
             "indicators": indicators,
             "serverVersion": server_ver,

@@ -954,7 +954,7 @@ export const App: React.FC = () => {
     setIsDrawerOpen(true);
   }, []);
 
-  // 全域快捷鍵：Alt (Option) + 1/2 開啟財神筆快速下單區 (買進整股/零股)，Alt + 3 開啟今日交易單
+  // 全域快捷鍵：Alt (Option) + 1/2 開啟財神筆快速下單區 (買進整股/賣出整股)，Alt + 3 開啟今日交易單
   useEffect(() => {
     const handleGlobalOrderShortcut = (e: KeyboardEvent) => {
       if (standaloneChartCode || isStandaloneVault || isVaultPasswordModalOpen) return;
@@ -976,7 +976,7 @@ export const App: React.FC = () => {
 
       const shortcutMap: Record<string, { action: 'buy' | 'sell'; unit: 'lot' | 'share' }> = {
         Digit1: { action: 'buy', unit: 'lot' },
-        Digit2: { action: 'buy', unit: 'share' },
+        Digit2: { action: 'sell', unit: 'lot' },
       };
       const matched = shortcutMap[e.code];
       if (!matched) return;
@@ -1543,6 +1543,18 @@ export const App: React.FC = () => {
                   )}
                   <span className="global-pill-arrow">›</span>
                 </button>
+                {marketIndices.TSE?.estimatedVolumeText && (
+                  <div
+                    className="index-pill tse-est-vol-pill"
+                    title={marketIndices.TSE.estimatedVolumeTooltip || '加權指數盤中預估成交金額'}
+                  >
+                    <span className="global-pill-icon">📊</span>
+                    <span className="global-pill-title">
+                      預估量{' '}
+                      <span className="tse-est-vol-value">{marketIndices.TSE.estimatedVolumeText}</span>
+                    </span>
+                  </div>
+                )}
               </div>
             )}
           </div>

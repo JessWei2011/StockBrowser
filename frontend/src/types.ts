@@ -92,6 +92,9 @@ export interface MarketIndexState {
   low?: number | null;
   volumeText?: string | null;
   volumeAmount?: number | null;
+  estimatedVolumeAmount?: number | null;
+  estimatedVolumeText?: string | null;
+  estimatedVolumeTooltip?: string | null;
   points?: number[];
   pointTimestamps?: number[];
   marketStatus?: string | null;

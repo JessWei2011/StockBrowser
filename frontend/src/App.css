@@ -1507,6 +1507,28 @@ button, input, select, textarea {
   color: #10b981;
 }
 
+/* ── 大盤盤中預估成交量膠囊（僅 09:00–13:30 顯示） ── */
+.tse-est-vol-pill {
+  background: var(--bg-card);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  color: var(--text-main);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+  cursor: default;
+}
+
+.tse-est-vol-value {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #f59e0b;
+}
+
+[data-theme='light'] .tse-est-vol-value {
+  color: #b45309;
+}
+
 /* ── 美元走勢彈窗 (日間/夜間主題完全自適應) ── */
 .usdtwd-chart-container {
   position: relative;

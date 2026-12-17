@@ -134,3 +134,45 @@ def test_intraday_session_context_flips_at_market_open(monkeypatch):
     assert open_target == date(2026, 12, 17)
     assert open_td is True
     assert pre_key != open_key
+
+
+def test_yahoo_tw_libra_parser_preserves_closing_surge_and_filters_date():
+    from datetime import timezone, timedelta
+    from backend.app.services.stock_chart_service import (
+        _parse_yahoo_tw_libra_chart,
+        _downsample_intraday_to_sparkline,
+    )
+
+    tw_tz = timezone(timedelta(hours=8))
+    ts_list = [
+        int(datetime(2026, 12, 17, 9, 1, tzinfo=tw_tz).timestamp()),
+        int(datetime(2026, 12, 17, 9, 4, tzinfo=tw_tz).timestamp()),
+        int(datetime(2026, 12, 17, 13, 25, tzinfo=tw_tz).timestamp()),
+        int(datetime(2026, 12, 17, 13, 30, tzinfo=tw_tz).timestamp()),
+    ]
+    chart = {
+        "timestamp": ts_list,
+        "indicators": {
+            "quote": [{
+                "open": [107.5, 108.0, 105.0, 112.5],
+                "high": [108.0, 108.5, 105.5, 112.5],
+                "low": [106.5, 107.5, 105.0, 112.5],
+                "close": [106.5, 108.0, 105.5, 112.5],
+                "volume": [6221, 1000, 764, 27756],
+            }]
+        },
+    }
+
+    pts = _parse_yahoo_tw_libra_chart(chart, target_date=date(2026, 12, 17))
+    assert len(pts) == 4
+    assert pts[0]["time"] == "09:01"
+    assert pts[-1]["time"] == "13:30"
+    assert pts[-1]["price"] == 112.5
+    assert pts[-1]["volume"] == 27756000  # 張 -> 股
+
+    sp = _downsample_intraday_to_sparkline(pts)
+    assert sp[0] == {"r": 0.004, "p": 106.5}
+    assert sp[-1] == {"r": 1.0, "p": 112.5}
+
+    # 非目標日期應被過濾掉
+    assert _parse_yahoo_tw_libra_chart(chart, target_date=date(2026, 12, 18)) == []

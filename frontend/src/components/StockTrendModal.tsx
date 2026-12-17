@@ -230,16 +230,33 @@ const StockTrendModalContent: React.FC<StockTrendModalProps> = ({
         });
       }
 
-      // 若即時現價與最新點位有差異，追加最新點位
+      // 若即時現價/收盤價與最新點位有差異，追加或對齊最新點位（涵蓋盤中與 13:30 尾盤撮合）
       const twNow = getCurrentTwMarketProgress();
-      if (twNow.isTrading && currentPrice > 0) {
+      if (currentPrice > 0) {
         const lastPt = list[list.length - 1];
-        if (lastPt && (Math.abs(twNow.r - lastPt.r) > 0.002 || Math.abs(currentPrice - lastPt.price) > 0.01)) {
-          list.push({
-            r: Math.max(lastPt.r + 0.001, twNow.r),
-            timeStr: twNow.timeStr,
-            price: currentPrice,
-          });
+        if (twNow.isTrading) {
+          if (lastPt && (Math.abs(twNow.r - lastPt.r) > 0.002 || Math.abs(currentPrice - lastPt.price) > 0.01)) {
+            list.push({
+              r: Math.max(lastPt.r + 0.001, twNow.r),
+              timeStr: twNow.timeStr,
+              price: currentPrice,
+            });
+          }
+        } else if (twNow.r >= 1.0 && lastPt) {
+          if (lastPt.r < 0.995) {
+            list.push({
+              r: 1.0,
+              timeStr: '13:30',
+              price: currentPrice,
+            });
+          } else if (Math.abs(currentPrice - lastPt.price) > 0.01) {
+            list[list.length - 1] = {
+              ...lastPt,
+              r: 1.0,
+              timeStr: '13:30',
+              price: currentPrice,
+            };
+          }
         }
       }
     } else {

@@ -1545,22 +1545,205 @@ def _extract_sparkline_points_from_df(df, target_date: Optional[date] = None) ->
     return pts
 
 
+_YAHOO_TW_LIBRA_URL = (
+    "https://tw.stock.yahoo.com/_td-stock/api/resource/"
+    "FinanceChartService.ApacLibraCharts;autoRefresh={ts};symbols={symbols};type=tick"
+)
+_YAHOO_TW_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "application/json",
+    "Referer": "https://tw.stock.yahoo.com/",
+}
+
+
+def _parse_yahoo_tw_libra_chart(chart: dict, target_date: Optional[date] = None) -> list[dict]:
+    """解析 Yahoo TW ApacLibraCharts 單檔 1 分鐘即時分時資料（零延遲、含 13:30 尾盤撮合）。"""
+    if not isinstance(chart, dict):
+        return []
+    timestamps = chart.get("timestamp") or []
+    quotes_list = (chart.get("indicators") or {}).get("quote") or []
+    if not timestamps or not quotes_list:
+        return []
+    q0 = quotes_list[0] or {}
+    closes = q0.get("close") or []
+    opens = q0.get("open") or []
+    highs = q0.get("high") or []
+    lows = q0.get("low") or []
+    vols = q0.get("volume") or []
+
+    from datetime import timezone
+    tw_tz = timezone(timedelta(hours=8))
+
+    parsed: list[tuple[datetime, float, float, float, float, int]] = []
+    n = min(len(timestamps), len(closes))
+    for i in range(n):
+        ts_val = timestamps[i]
+        c_val = closes[i]
+        if ts_val is None or c_val is None:
+            continue
+        try:
+            c_f = float(c_val)
+            if c_f != c_f or c_f <= 0:
+                continue
+            dt = datetime.fromtimestamp(int(ts_val), tz=tw_tz)
+            o_f = float(opens[i]) if i < len(opens) and opens[i] is not None else c_f
+            h_f = float(highs[i]) if i < len(highs) and highs[i] is not None else c_f
+            l_f = float(lows[i]) if i < len(lows) and lows[i] is not None else c_f
+            # Yahoo TW Libra 的 volume 單位為「張」，轉換為「股」以與前端 StockTrendModal 一致
+            v_lots = int(vols[i]) if i < len(vols) and vols[i] is not None and vols[i] > 0 else 0
+            parsed.append((dt, o_f, h_f, l_f, c_f, v_lots * 1000))
+        except Exception:
+            continue
+
+    if not parsed:
+        return []
+
+    keep_date = target_date if target_date is not None else max(item[0].date() for item in parsed)
+    points: list[dict] = []
+    for dt, o_f, h_f, l_f, c_f, v_shares in parsed:
+        if dt.date() != keep_date:
+            continue
+        t_str = dt.strftime("%H:%M")
+        pt = {
+            "time": t_str,
+            "r": _time_str_to_progress(t_str),
+            "price": round(c_f, 2),
+            "open": round(o_f, 2),
+            "high": round(h_f, 2),
+            "low": round(l_f, 2),
+            "volume": v_shares,
+        }
+        if points and points[-1]["time"] == t_str:
+            points[-1] = pt
+        else:
+            points.append(pt)
+
+    points.sort(key=lambda item: item["r"])
+    return points
+
+
+def _downsample_intraday_to_sparkline(points_1m: list[dict]) -> list[dict]:
+    """將 1 分鐘真實分時資料降採樣為縮圖點位（保留開盤、每 5 分鐘與最後一點如 13:30 尾盤）"""
+    if not points_1m:
+        return []
+    sampled: list[dict] = []
+    last_bucket: Optional[int] = None
+    for idx, pt in enumerate(points_1m):
+        parts = pt["time"].split(":")
+        total_mins = int(parts[0]) * 60 + int(parts[1]) if len(parts) >= 2 else 540
+        bucket = (total_mins - 540) // 5
+        is_first = idx == 0
+        is_last = idx == len(points_1m) - 1
+        item = {"r": pt["r"], "p": pt["price"]}
+        if is_first or is_last or bucket != last_bucket:
+            if sampled and sampled[-1]["r"] == item["r"]:
+                sampled[-1]["p"] = item["p"]
+            else:
+                sampled.append(item)
+            last_bucket = bucket
+        elif len(sampled) > 1:
+            # 同一個 5 分鐘桶內更新為最新收盤價，但保留第一點 (09:00/09:01) 不被覆蓋
+            sampled[-1] = item
+    return sampled
+
+
+def _fetch_yahoo_tw_libra_chunk(symbols: list[str], target_date: Optional[date] = None) -> dict[str, list[dict]]:
+    """呼叫 Yahoo TW ApacLibraCharts 批次取得即時 1m 分時；若因單一無效代號 404 則退回逐檔抓取。"""
+    import json
+    import urllib.parse
+    import requests
+
+    if not symbols:
+        return {}
+
+    def _request_syms(sym_list: list[str]) -> Optional[dict[str, list[dict]]]:
+        url = _YAHOO_TW_LIBRA_URL.format(
+            ts=int(time.time()),
+            symbols=urllib.parse.quote(json.dumps(sym_list, separators=(",", ":"))),
+        )
+        try:
+            resp = requests.get(url, headers=_YAHOO_TW_HEADERS, timeout=6)
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+            if not isinstance(payload, list):
+                return None
+            out: dict[str, list[dict]] = {}
+            for entry in payload:
+                if not isinstance(entry, dict):
+                    continue
+                sym = entry.get("symbol")
+                if not sym:
+                    continue
+                pts = _parse_yahoo_tw_libra_chart(entry.get("chart") or {}, target_date=target_date)
+                if pts:
+                    out[sym] = pts
+            return out
+        except Exception as e:
+            logger.debug(f"Yahoo TW Libra request failed for {len(sym_list)} symbols: {e}")
+            return None
+
+    batch_res = _request_syms(symbols)
+    if batch_res is not None:
+        return batch_res
+
+    if len(symbols) == 1:
+        return {}
+
+    # 批次中若混有錯誤後綴 (.TW/.TWO) 會導致整批 404，退回並行單檔查詢確保其餘股票正常取得即時資料
+    from concurrent.futures import ThreadPoolExecutor
+    fallback_out: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(symbols))) as executor:
+        for single_res in executor.map(lambda s: _request_syms([s]), symbols):
+            if single_res:
+                fallback_out.update(single_res)
+    return fallback_out
+
+
 def _batch_download_sparklines(
     symbol_to_code: dict[str, str],
     target_date: Optional[date] = None,
 ) -> dict[str, list[dict]]:
-    """使用 yfinance 單次批次下載多檔當日 5m 分時走勢並解析為縮圖點位"""
+    """
+    批次下載多檔當日即時分時走勢並解析為縮圖點位：
+    1. 優先使用 Yahoo TW ApacLibraCharts（零延遲、含 13:30 最後一盤撮合）。
+    2. 僅針對 Yahoo TW 未取到資料的個股退回 yfinance 5m（可能延遲 20 分鐘）。
+    """
     if not symbol_to_code:
         return {}
+
+    symbols = list(symbol_to_code.keys())
+    extracted: dict[str, list[dict]] = {}
+
+    # 1. Primary: Yahoo TW ApacLibraCharts（每批最多 15 檔，並行抓取）
+    chunk_size = 15
+    chunks = [symbols[i:i + chunk_size] for i in range(0, len(symbols), chunk_size)]
+    from concurrent.futures import ThreadPoolExecutor
+    try:
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as executor:
+            chunk_results = list(executor.map(lambda ch: _fetch_yahoo_tw_libra_chunk(ch, target_date=target_date), chunks))
+        for res_map in chunk_results:
+            for sym, pts_1m in res_map.items():
+                code = symbol_to_code.get(sym)
+                if code and pts_1m:
+                    sp = _downsample_intraday_to_sparkline(pts_1m)
+                    if sp:
+                        extracted[code] = sp
+    except Exception as e:
+        logger.warning(f"Yahoo TW Libra batch sparkline failed: {e}")
+
+    # 2. Fallback: yfinance（僅針對尚未取得的股票）
+    missing_map = {sym: code for sym, code in symbol_to_code.items() if code not in extracted}
+    if not missing_map:
+        return extracted
 
     import pandas as pd
     import yfinance as yf
 
-    symbols = list(symbol_to_code.keys())
-    extracted: dict[str, list[dict]] = {}
+    missing_symbols = list(missing_map.keys())
     try:
         df = yf.download(
-            tickers=symbols,
+            tickers=missing_symbols,
             period="1d",
             interval="5m",
             group_by="ticker",
@@ -1569,7 +1752,7 @@ def _batch_download_sparklines(
             threads=True,
         )
     except Exception as e:
-        logger.warning(f"Batch sparkline yf.download failed for {len(symbols)} symbols: {e}")
+        logger.warning(f"Batch sparkline yf.download fallback failed for {len(missing_symbols)} symbols: {e}")
         return extracted
 
     if df is None or df.empty:
@@ -1579,7 +1762,7 @@ def _batch_download_sparklines(
     level0 = set(df.columns.get_level_values(0)) if is_multi else set()
     level1 = set(df.columns.get_level_values(1)) if is_multi else set()
 
-    for sym, code in symbol_to_code.items():
+    for sym, code in missing_map.items():
         try:
             sub_df = None
             if is_multi:
@@ -1587,7 +1770,7 @@ def _batch_download_sparklines(
                     sub_df = df[sym]
                 elif sym in level1:
                     sub_df = df.xs(sym, axis=1, level=1)
-            elif len(symbols) == 1:
+            elif len(missing_symbols) == 1:
                 sub_df = df
 
             pts = _extract_sparkline_points_from_df(sub_df, target_date=target_date)
@@ -1708,42 +1891,64 @@ def get_stock_intraday_trend(code: str) -> dict:
 
     points = []
     suffixes = [".TWO", ".TW"] if exchange == "OTC" else [".TW", ".TWO"]
-    try:
-        import yfinance as yf
-        for s in suffixes:
-            try:
-                ticker = yf.Ticker(f"{code}{s}")
-                df = ticker.history(period="1d", interval="1m")
-                if df is not None and not df.empty:
-                    parsed_1m = []
-                    for ts_idx, row in df.iterrows():
-                        dt = ts_idx.to_pydatetime() if hasattr(ts_idx, "to_pydatetime") else ts_idx
-                        if getattr(dt, "tzinfo", None) is not None:
-                            dt = dt.astimezone(tw_tz)
-                        parsed_1m.append((dt, row))
-                    if not parsed_1m:
-                        continue
-                    keep_date = target_date if target_date is not None else max(dt.date() for dt, _ in parsed_1m)
-                    for dt, row in parsed_1m:
-                        if dt.date() != keep_date:
+
+    # 1. Primary: Yahoo TW ApacLibraCharts（零延遲、含 13:30 最後一盤撮合）
+    for s in suffixes:
+        sym = f"{code}{s}"
+        libra_map = _fetch_yahoo_tw_libra_chunk([sym], target_date=target_date)
+        libra_pts = libra_map.get(sym)
+        if libra_pts:
+            points = [
+                {
+                    "time": pt["time"],
+                    "price": pt["price"],
+                    "volume": pt["volume"],
+                    "high": pt["high"],
+                    "low": pt["low"],
+                    "open": pt["open"],
+                }
+                for pt in libra_pts
+            ]
+            break
+
+    # 2. Fallback: yfinance 1m（可能延遲 20 分鐘，僅在 Yahoo TW 不可用時啟用）
+    if not points:
+        try:
+            import yfinance as yf
+            for s in suffixes:
+                try:
+                    ticker = yf.Ticker(f"{code}{s}")
+                    df = ticker.history(period="1d", interval="1m")
+                    if df is not None and not df.empty:
+                        parsed_1m = []
+                        for ts_idx, row in df.iterrows():
+                            dt = ts_idx.to_pydatetime() if hasattr(ts_idx, "to_pydatetime") else ts_idx
+                            if getattr(dt, "tzinfo", None) is not None:
+                                dt = dt.astimezone(tw_tz)
+                            parsed_1m.append((dt, row))
+                        if not parsed_1m:
                             continue
-                        p = round(float(row["Close"]), 2)
-                        v = int(row["Volume"]) if "Volume" in row and row["Volume"] > 0 else 0
-                        t_str = dt.strftime("%H:%M")
-                        points.append({
-                            "time": t_str,
-                            "price": p,
-                            "volume": v,
-                            "high": round(float(row["High"]), 2),
-                            "low": round(float(row["Low"]), 2),
-                            "open": round(float(row["Open"]), 2),
-                        })
-                    if points:
-                        break
-            except Exception:
-                continue
-    except Exception as e:
-        logger.warning(f"Failed to fetch intraday points for {code}: {e}")
+                        keep_date = target_date if target_date is not None else max(dt.date() for dt, _ in parsed_1m)
+                        for dt, row in parsed_1m:
+                            if dt.date() != keep_date:
+                                continue
+                            p = round(float(row["Close"]), 2)
+                            v = int(row["Volume"]) if "Volume" in row and row["Volume"] > 0 else 0
+                            t_str = dt.strftime("%H:%M")
+                            points.append({
+                                "time": t_str,
+                                "price": p,
+                                "volume": v,
+                                "high": round(float(row["High"]), 2),
+                                "low": round(float(row["Low"]), 2),
+                                "open": round(float(row["Open"]), 2),
+                            })
+                        if points:
+                            break
+                except Exception:
+                    continue
+        except Exception as e:
+            logger.warning(f"Failed to fetch intraday points for {code}: {e}")
 
     result = {
         "code": code,
