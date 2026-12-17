@@ -30,6 +30,11 @@ TZ_TAIPEI = ZoneInfo("Asia/Taipei")
 DEFAULT_API_BASE = "http://localhost:8000"
 DEFAULT_DISCORD_CHANNEL_ID = "1577516665493790731"
 DYNAMIC_GROUP_NAME = "動態區"
+DIVIDER_OVERSOLD_GOLDEN = "/超賣+黃叉"
+DIVIDER_GOLDEN = "/黃叉"
+MANAGED_DYNAMIC_DIVIDERS = (DIVIDER_OVERSOLD_GOLDEN, DIVIDER_GOLDEN)
+OVERSOLD_KD_STRICT_THRESHOLD = 20.0
+OVERSOLD_KD_NEAR_THRESHOLD = 25.0
 SCAN_INTERVAL_SEC = 5 * 60  # 每 5 分鐘掃描一次
 
 
@@ -191,12 +196,36 @@ def evaluate_60m_dmi_bullish(kline: list[dict], near_gap: float = 0.0) -> tuple[
     return False, gap > near_gap
 
 
+def classify_60m_oversold_golden(
+    prev_k: float | None,
+    prev_d: float | None,
+    curr_k: float | None,
+    curr_d: float | None,
+) -> str | None:
+    """
+    判斷 60 分 KD 黃金交叉是否位於超賣區或接近超賣區：
+    - 交叉前或當根 K/D 最小值 <= 20.0 -> "oversold"（超賣區）
+    - 交叉前或當根 K/D 最小值 <= 25.0 -> "near_oversold"（接近超賣區）
+    - 其餘 -> None
+    """
+    vals = [v for v in (prev_k, prev_d, curr_k, curr_d) if v is not None]
+    if len(vals) < 4:
+        return None
+    min_kd = min(float(v) for v in vals)
+    if min_kd <= OVERSOLD_KD_STRICT_THRESHOLD:
+        return "oversold"
+    if min_kd <= OVERSOLD_KD_NEAR_THRESHOLD:
+        return "near_oversold"
+    return None
+
+
 def _analyze_stock_kd_and_state(
     api_base: str,
     code: str,
     name: str,
     interval: str = "60m",
     today_prefix: str | tuple[str, ...] | None = None,
+    require_today_prefixes: str | tuple[str, ...] | None = None,
 ) -> tuple[dict | None, dict]:
     """
     取得個股指定週期 (60m 或 1d) K 線資料，回傳 (KD交叉事件, 最新指標狀態)。
@@ -242,16 +271,28 @@ def _analyze_stock_kd_and_state(
                 matched_idx = i
                 matched_signal = sig
     else:
-        sig = _detect_pair(kline[-2], kline[-1])
-        if sig:
-            matched_idx = len(kline) - 1
-            matched_signal = sig
+        latest_date = str(kline[-1].get("date") or "")
+        if not require_today_prefixes or latest_date.startswith(require_today_prefixes):
+            sig = _detect_pair(kline[-2], kline[-1])
+            if sig:
+                matched_idx = len(kline) - 1
+                matched_signal = sig
 
     if matched_signal is None or matched_idx is None:
         return None, state_info
 
     prev_bar = kline[matched_idx - 1]
     curr_bar = kline[matched_idx]
+    oversold_tier = (
+        classify_60m_oversold_golden(
+            prev_bar.get("k"),
+            prev_bar.get("d"),
+            curr_bar.get("k"),
+            curr_bar.get("d"),
+        )
+        if interval == "60m" and matched_signal == "golden"
+        else None
+    )
     cross_res = {
         "code": code,
         "name": data.get("name") or name or code,
@@ -262,6 +303,8 @@ def _analyze_stock_kd_and_state(
         "prev_d": prev_bar.get("d"),
         "curr_k": curr_bar.get("k"),
         "curr_d": curr_bar.get("d"),
+        "oversold_tier": oversold_tier,
+        "is_oversold_golden": oversold_tier is not None,
     }
     return cross_res, state_info
 
@@ -286,6 +329,7 @@ def scan_kd_crosses(
     logger: logging.Logger | None = None,
     interval: str = "60m",
     today_prefix: str | tuple[str, ...] | None = None,
+    require_today_prefixes: str | tuple[str, ...] | None = None,
 ) -> dict:
     """
     掃描所有追蹤清單非 ETF 個股之指定週期 (60m / 1d) KD 金叉/死叉，
@@ -311,7 +355,15 @@ def scan_kd_crosses(
     if watchlist:
         with ThreadPoolExecutor(max_workers=4) as executor:
             futures = {
-                executor.submit(_analyze_stock_kd_and_state, api_base, code, name, interval, today_prefix): (code, name)
+                executor.submit(
+                    _analyze_stock_kd_and_state,
+                    api_base,
+                    code,
+                    name,
+                    interval,
+                    today_prefix,
+                    require_today_prefixes,
+                ): (code, name)
                 for code, name in watchlist.items()
             }
             for fut in as_completed(futures):
@@ -358,20 +410,39 @@ def build_discord_embed_dicts(
     total_scanned: int,
     scanned_at: str,
     interval: str = "60m",
+    oversold_golden: list[dict] | None = None,
 ) -> list[dict]:
-    """將 KD 金叉/死叉結果格式化為 Discord Embed 字典列表"""
+    """將 KD 金叉/死叉結果格式化為 Discord Embed 字典列表（超賣區黃金交叉獨立高優先置頂）"""
     embeds: list[dict] = []
     label_prefix = "60分KD" if interval == "60m" else "日KD"
+    oversold_list = oversold_golden or []
 
-    def _fmt_lines(items: list[dict]) -> str:
+    def _fmt_lines(items: list[dict], show_oversold_tag: bool = False) -> str:
         lines = []
         for h in items:
+            tag = ""
+            if show_oversold_tag:
+                tag = "🔥[超賣] " if h.get("oversold_tier") == "oversold" else "⚡[近超賣] "
             lines.append(
-                f"• **{h['code']} {h['name']}** | `{h['bar_date']}` 現價 **{h['close']}** | "
+                f"• {tag}**{h['code']} {h['name']}** | `{h['bar_date']}` 現價 **{h['close']}** | "
                 f"K: `{h['prev_k']:.1f}→{h['curr_k']:.1f}` / D: `{h['prev_d']:.1f}→{h['curr_d']:.1f}`"
             )
         return "\n".join(lines)
 
+    if oversold_list:
+        embeds.append(
+            {
+                "title": f"🚨【高優先】{label_prefix} 超賣區黃金交叉（{len(oversold_list)} 檔）",
+                "description": _fmt_lines(oversold_list, show_oversold_tag=True)[:4000],
+                "color": 0xF59E0B,
+                "footer": {
+                    "text": (
+                        f"高優先條件：60分K/D ≤ {int(OVERSOLD_KD_NEAR_THRESHOLD)} 且黃金交叉（不限 DMI）｜ "
+                        f"掃描時間: {scanned_at} ｜ 共掃描 {total_scanned} 檔"
+                    )
+                },
+            }
+        )
     if golden:
         embeds.append(
             {
@@ -405,6 +476,63 @@ def build_discord_embed_dicts(
 def _dynamic_state_path() -> Path:
     base_dir = Path(__file__).resolve().parent.parent
     return base_dir / "data" / "dynamic_zone_state.json"
+
+
+def _sent_keys_path() -> Path:
+    base_dir = Path(__file__).resolve().parent.parent
+    return base_dir / "data" / "kd60_sent_keys.json"
+
+
+def load_sent_keys(today_str: str) -> set[tuple[str, str, str, str]]:
+    """載入當日已發送的 Discord 通知去重鍵；跨日時自動清空。"""
+    p = _sent_keys_path()
+    if not p.exists():
+        return set()
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or data.get("date") != today_str:
+            return set()
+        raw_keys = data.get("keys") or []
+        return {
+            (str(k[0]), str(k[1]), str(k[2]), str(k[3]))
+            for k in raw_keys
+            if isinstance(k, list) and len(k) == 4
+        }
+    except Exception:
+        return set()
+
+
+def save_sent_keys(today_str: str, sent_keys: set[tuple[str, str, str, str]]) -> None:
+    """持久化當日已發送的 Discord 通知去重鍵，避免盤中重啟腳本重複洗版。"""
+    p = _sent_keys_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        payload = {
+            "date": today_str,
+            "keys": [list(k) for k in sorted(sent_keys)],
+        }
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def sync_sent_keys_for_today(today_str: str, sent_keys: set[tuple[str, str, str, str]]) -> None:
+    """跨日時清空記憶體中的 sent_keys 並重設當日檔案；同日不重複清空。"""
+    p = _sent_keys_path()
+    file_date = None
+    if p.exists():
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                file_date = data.get("date")
+        except Exception:
+            file_date = None
+    if file_date != today_str:
+        sent_keys.clear()
+        save_sent_keys(today_str, sent_keys)
 
 
 def load_dynamic_state() -> dict[str, dict]:
@@ -447,6 +575,7 @@ def clear_dynamic_zone(
     group_id = target_grp["id"]
     items = target_grp.get("items") or []
     removed = 0
+    failed = 0
     for it in items:
         code = str(it.get("code") or "").strip()
         if not code:
@@ -460,9 +589,13 @@ def clear_dynamic_zone(
             request_json(url, method="DELETE", timeout=10)
             removed += 1
         except Exception as e:
+            failed += 1
             logger.warning(f"盤前清空「{DYNAMIC_GROUP_NAME}」{code} 失敗: {e}")
 
-    save_dynamic_state({"_cleared_date": today_str})
+    if failed == 0:
+        save_dynamic_state({"_cleared_date": today_str})
+    else:
+        logger.warning(f"盤前清空「{DYNAMIC_GROUP_NAME}」有 {failed} 筆失敗，保留未清空標記待下輪重試。")
     if removed:
         logger.info(f"盤前已清空「{DYNAMIC_GROUP_NAME}」舊名單（共 {removed} 檔），等待 09:00 開盤後依條件自動加入。")
 
@@ -476,10 +609,15 @@ def sync_dynamic_zone(
     status_60m_by_code: dict[str, dict] | None = None,
 ) -> None:
     """
-    自動維護 StockBrowser「動態區」追蹤清單：
-    - 移除條件：任一週期 (60m / 1d) KD 死叉、60m 已處於 K < D 空頭、60m DMI 轉弱 (-DI > +DI) 或已暫停訂閱。
-    - 加入條件：任一週期 KD 金叉 且 60m DMI 符合 (+DI >= -DI) 且未處於 60m KD 空頭，並排除同輪應移出者。
-    - 依「雙金叉優先置頂，其次依最新觸發金叉時間由新到舊」重新排序。
+    自動維護 StockBrowser「動態區」追蹤清單與分類分隔標籤：
+    - 分類順序：/超賣+黃叉（高優先置頂）→ /黃叉（一般黃金交叉）；有股票時才顯示該分類標籤。
+    - 加入條件：
+      * 超賣+黃叉：60m KD 黃金交叉且交叉前/當根 K 或 D <= 25（不檢查 DMI，僅排除 60m K<D 空頭或暫停訂閱）。
+      * 一般黃叉：任一週期 KD 金叉 且 60m DMI 符合 (+DI >= -DI) 且未處於 60m KD 空頭。
+    - 移除條件（以 60 分 K 為主，不因日 K 死叉移出）：
+      * 超賣+黃叉個股：60m KD 死叉、60m K < D 空頭、暫停訂閱或開盤前清空（不因 DMI 轉弱移出）。
+      * 一般黃叉個股：60m KD 死叉、60m K < D 空頭、60m DMI 轉弱 (-DI > +DI)、暫停訂閱或開盤前清空。
+    - 各分類內依「雙金叉優先，其次依最新觸發金叉時間由新到舊」排序。
     """
     target_grp = None
     for grp in bootstrap.get("groups") or []:
@@ -491,18 +629,48 @@ def sync_dynamic_zone(
         return
 
     group_id = target_grp["id"]
-    current_codes = [str(it.get("code") or "").strip().upper() for it in (target_grp.get("items") or []) if it.get("code")]
-    current_set = set(current_codes)
+    raw_items = target_grp.get("items") or []
+    current_raw_order: list[str] = []
+    current_stocks: list[str] = []
+    existing_dividers: set[str] = set()
+    custom_dividers: list[str] = []
+
+    for it in raw_items:
+        raw_code = str(it.get("code") or "").strip()
+        if not raw_code:
+            continue
+        if raw_code.startswith("/") or it.get("securityType") == "DIVIDER":
+            current_raw_order.append(raw_code)
+            existing_dividers.add(raw_code)
+            if raw_code not in MANAGED_DYNAMIC_DIVIDERS:
+                custom_dividers.append(raw_code)
+        else:
+            norm = raw_code.upper()
+            current_raw_order.append(norm)
+            current_stocks.append(norm)
+
+    current_set = set(current_stocks)
     paused_set = {str(c).strip().upper() for c in (bootstrap.get("pausedCodes") or [])}
     state = load_dynamic_state()
     now_ts = time.time()
 
-    # 1. 移除發生死叉、60m K<D、60m DMI 轉弱或已停止訂閱的個股
-    state_map = status_60m_by_code or {}
-    weak_codes = {
-        c for c in current_set
-        if state_map.get(c, {}).get("kd_bearish") or state_map.get(c, {}).get("dmi_bearish")
+    oversold_golden_codes = {
+        str(item.get("code") or "").strip().upper()
+        for item in (golden_by_interval.get("60m") or [])
+        if item.get("is_oversold_golden")
     }
+
+    # 1. 移除條件：死叉、60m K<D、暫停訂閱；一般個股另檢查 60m DMI 轉弱，超賣+黃叉個股不受 DMI 限制
+    state_map = status_60m_by_code or {}
+    weak_codes: set[str] = set()
+    for c in current_set:
+        st_c = state_map.get(c, {})
+        is_oversold_member = bool(state.get(c, {}).get("oversold")) or (c in oversold_golden_codes)
+        if st_c.get("kd_bearish"):
+            weak_codes.add(c)
+        elif not is_oversold_member and st_c.get("dmi_bearish"):
+            weak_codes.add(c)
+
     to_remove = death_codes | weak_codes | (current_set & paused_set)
     removed: list[str] = []
     for code in sorted(to_remove):
@@ -515,32 +683,47 @@ def sync_dynamic_zone(
                     timeout=10,
                 )
                 current_set.discard(code)
-                current_codes = [c for c in current_codes if c != code]
+                current_stocks = [c for c in current_stocks if c != code]
+                current_raw_order = [c for c in current_raw_order if c != code]
                 removed.append(code)
             except Exception as e:
                 logger.warning(f"從「{DYNAMIC_GROUP_NAME}」移出 {code} 失敗: {e}")
 
-    # 2. 加入金叉個股（排除同輪應移出者，且須符合 60m DMI 多方且未處於 60m K<D 空頭）
+    # 2. 加入金叉個股（超賣+黃叉放寬 DMI；一般黃叉須符合 60m DMI 多方）
     added: list[str] = []
+    has_60m_snapshot = bool(state_map)
     for interval in ("60m", "1d"):
         for item in golden_by_interval.get(interval) or []:
             code = str(item.get("code") or "").strip().upper()
             if not code or code in to_remove or code in paused_set:
                 continue
+            is_oversold_hit = interval == "60m" and bool(item.get("is_oversold_golden"))
+            already_oversold = bool(state.get(code, {}).get("oversold"))
             st_60m = state_map.get(code)
-            if st_60m and (
-                not st_60m.get("dmi_ok", True)
-                or st_60m.get("kd_bearish")
-                or st_60m.get("dmi_bearish")
-            ):
+            if st_60m and st_60m.get("kd_bearish"):
                 continue
-            entry = state.get(code) or {"intervals": [], "last_ts": now_ts}
+            if not (is_oversold_hit or already_oversold):
+                if has_60m_snapshot and st_60m is None:
+                    # 60m API 該輪逾時或查無資料時保守略過，避免未經驗證之個股混入
+                    continue
+                if st_60m and (not st_60m.get("dmi_ok", True) or st_60m.get("dmi_bearish")):
+                    continue
+
+            entry = state.get(code) or {"intervals": [], "last_ts": now_ts, "oversold": False}
             intervals = set(entry.get("intervals") or [])
             if interval not in intervals:
                 intervals.add(interval)
                 entry["last_ts"] = now_ts
             elif code not in current_set:
                 entry["last_ts"] = now_ts
+            if is_oversold_hit:
+                if not entry.get("oversold"):
+                    entry["last_ts"] = now_ts
+                entry["oversold"] = True
+                if item.get("oversold_tier"):
+                    entry["oversold_tier"] = item.get("oversold_tier")
+            else:
+                entry.setdefault("oversold", False)
             entry["intervals"] = sorted(intervals)
             state[code] = entry
 
@@ -553,33 +736,85 @@ def sync_dynamic_zone(
                         timeout=10,
                     )
                     current_set.add(code)
-                    current_codes.append(code)
+                    current_stocks.append(code)
+                    current_raw_order.append(code)
                     added.append(code)
                 except urllib.error.HTTPError as he:
                     if he.code == 409:
                         current_set.add(code)
+                        if code not in current_stocks:
+                            current_stocks.append(code)
+                        if code not in current_raw_order:
+                            current_raw_order.append(code)
                     else:
                         logger.warning(f"加入 {code} 至「{DYNAMIC_GROUP_NAME}」失敗 (HTTP {he.code})")
                 except Exception as e:
                     logger.warning(f"加入 {code} 至「{DYNAMIC_GROUP_NAME}」失敗: {e}")
 
-    # 3. 排序：雙金叉 (2) > 單金叉 (1)，再依最新觸發時間由新到舊
-    for c in current_codes:
+    # 3. 分類並同步分隔標籤（有股票時才顯示該分類標籤）
+    for c in current_stocks:
         if c not in state:
-            state[c] = {"intervals": [], "last_ts": 0.0}
+            state[c] = {"intervals": [], "last_ts": 0.0, "oversold": False}
 
-    sorted_codes = sorted(
-        current_codes,
-        key=lambda c: (len(state.get(c, {}).get("intervals") or []), float(state.get(c, {}).get("last_ts") or 0.0)),
-        reverse=True,
-    )
+    def _sort_key(c: str) -> tuple[int, float]:
+        return (len(state.get(c, {}).get("intervals") or []), float(state.get(c, {}).get("last_ts") or 0.0))
 
-    if sorted_codes != current_codes and sorted_codes:
+    oversold_stocks = sorted([c for c in current_stocks if state.get(c, {}).get("oversold")], key=_sort_key, reverse=True)
+    normal_stocks = sorted([c for c in current_stocks if not state.get(c, {}).get("oversold")], key=_sort_key, reverse=True)
+
+    needed_dividers = {
+        DIVIDER_OVERSOLD_GOLDEN: len(oversold_stocks) > 0,
+        DIVIDER_GOLDEN: len(normal_stocks) > 0,
+    }
+    for div_code, needed in needed_dividers.items():
+        if needed and div_code not in existing_dividers:
+            try:
+                request_json(
+                    f"{api_base}/api/v1/groups/{urllib.parse.quote(group_id)}/items",
+                    method="POST",
+                    body={"code": div_code},
+                    timeout=10,
+                )
+                existing_dividers.add(div_code)
+                current_raw_order.append(div_code)
+            except urllib.error.HTTPError as he:
+                if he.code == 409:
+                    existing_dividers.add(div_code)
+                    if div_code not in current_raw_order:
+                        current_raw_order.append(div_code)
+                else:
+                    logger.warning(f"建立分類標籤 {div_code} 失敗 (HTTP {he.code})")
+            except Exception as e:
+                logger.warning(f"建立分類標籤 {div_code} 失敗: {e}")
+        elif not needed and div_code in existing_dividers:
+            try:
+                request_json(
+                    f"{api_base}/api/v1/groups/{urllib.parse.quote(group_id)}/items/divider?code={urllib.parse.quote(div_code)}",
+                    method="DELETE",
+                    timeout=10,
+                )
+                existing_dividers.discard(div_code)
+                current_raw_order = [c for c in current_raw_order if c != div_code]
+            except Exception as e:
+                logger.warning(f"移除空分類標籤 {div_code} 失敗: {e}")
+
+    desired_order: list[str] = []
+    if oversold_stocks:
+        if DIVIDER_OVERSOLD_GOLDEN in existing_dividers:
+            desired_order.append(DIVIDER_OVERSOLD_GOLDEN)
+        desired_order.extend(oversold_stocks)
+    if normal_stocks:
+        if DIVIDER_GOLDEN in existing_dividers:
+            desired_order.append(DIVIDER_GOLDEN)
+        desired_order.extend(normal_stocks)
+    desired_order.extend(custom_dividers)
+
+    if desired_order != current_raw_order and desired_order:
         try:
             request_json(
                 f"{api_base}/api/v1/groups/{urllib.parse.quote(group_id)}/items/order",
                 method="PATCH",
-                body={"codes": sorted_codes},
+                body={"codes": desired_order},
                 timeout=10,
             )
         except Exception as e:
@@ -587,7 +822,10 @@ def sync_dynamic_zone(
 
     save_dynamic_state(state)
     if added or removed:
-        logger.info(f"「{DYNAMIC_GROUP_NAME}」同步完成：新增 {added or '無'}、移出 {removed or '無'}，目前共 {len(sorted_codes)} 檔")
+        logger.info(
+            f"「{DYNAMIC_GROUP_NAME}」同步完成：新增 {added or '無'}、移出 {removed or '無'}，"
+            f"目前超賣+黃叉 {len(oversold_stocks)} 檔、一般黃叉 {len(normal_stocks)} 檔"
+        )
 
 
 def scan_once(
@@ -606,7 +844,6 @@ def scan_once(
         return []
 
     today_str = now_tw.strftime("%Y-%m-%d")
-    hm_now = now_tw.hour * 60 + now_tw.minute
     cal = bootstrap.get("marketCalendar") or {}
     tw_cal = cal.get("tw") if isinstance(cal.get("tw"), dict) else cal
     is_trading_day_today = (
@@ -615,10 +852,13 @@ def scan_once(
         and tw_cal.get("isTradingDay") is not False
     )
 
+    did_daily_clear = False
     if not dry_run and is_trading_day_today:
+        sync_sent_keys_for_today(today_str, sent_keys)
         dyn_state = load_dynamic_state()
-        if dyn_state.get("_cleared_date") != today_str and (hm_now < 9 * 60 or is_startup):
+        if dyn_state.get("_cleared_date") != today_str:
             clear_dynamic_zone(api_base, bootstrap, today_str, logger)
+            did_daily_clear = True
             # 重新取得最新 bootstrap 確保後續判斷使用清空後之名單
             try:
                 bootstrap = fetch_json(f"{api_base}/api/v1/bootstrap", timeout=15)
@@ -630,11 +870,15 @@ def scan_once(
         logger.info(f"非掃描時段 ({reason})，略過本次掃描。")
         return []
 
-    today_prefix = (now_tw.strftime("%Y-%m-%d"), now_tw.strftime("%m/%d")) if is_startup else None
+    today_prefixes = (now_tw.strftime("%Y-%m-%d"), now_tw.strftime("%m/%d"))
+    today_prefix = today_prefixes if (is_startup or did_daily_clear) else None
+    require_today_prefixes = today_prefixes if not force else None
     all_hits: list[dict] = []
-    embeds_to_send: list[dict] = []
+    high_priority_embeds: list[dict] = []
+    normal_embeds: list[dict] = []
+    pending_dedup_keys: set[tuple[str, str, str, str]] = set()
     golden_by_interval: dict[str, list[dict]] = {"60m": [], "1d": []}
-    death_codes: set[str] = set()
+    death_codes_60m: set[str] = set()
     status_60m_by_code: dict[str, dict] = {}
 
     for interval in ("60m", "1d"):
@@ -646,14 +890,16 @@ def scan_once(
             logger=logger,
             interval=interval,
             today_prefix=today_prefix,
+            require_today_prefixes=require_today_prefixes,
         )
         if interval == "60m":
             status_60m_by_code = result.get("status_by_code") or {}
         golden = result["golden"]
         death = result["death"]
         golden_by_interval[interval] = golden
-        for d in death:
-            death_codes.add(str(d["code"]).strip().upper())
+        if interval == "60m":
+            for d in death:
+                death_codes_60m.add(str(d["code"]).strip().upper())
 
         hits = golden + death
         all_hits.extend(hits)
@@ -662,28 +908,58 @@ def scan_once(
             logger.info(f"掃描 {result['total_scanned']} 檔完成，無個股發生 {label_prefix} 金叉或死叉。")
             continue
 
+        new_oversold_golden: list[dict] = []
         new_golden: list[dict] = []
         new_death: list[dict] = []
+        has_60m_snapshot = bool(status_60m_by_code)
         for h in hits:
-            dedup_key = (interval, h["code"], h["bar_date"], h["signal"])
-            label = f"📈 {label_prefix}金叉" if h["signal"] == "golden" else f"📉 {label_prefix}死叉"
+            is_oversold_hit = interval == "60m" and h["signal"] == "golden" and bool(h.get("is_oversold_golden"))
+            dedup_signal = "oversold_golden" if is_oversold_hit else h["signal"]
+            dedup_key = (interval, h["code"], h["bar_date"], dedup_signal)
+            if is_oversold_hit:
+                tier_txt = "超賣" if h.get("oversold_tier") == "oversold" else "近超賣"
+                label = f"🚨【高優先】{label_prefix}{tier_txt}金叉"
+            elif h["signal"] == "golden":
+                label = f"📈 {label_prefix}金叉"
+            else:
+                label = f"📉 {label_prefix}死叉"
             msg = (
                 f"{h['bar_date']} 現價 {h['close']} | "
                 f"K: {h['prev_k']:.1f}→{h['curr_k']:.1f}, D: {h['prev_d']:.1f}→{h['curr_d']:.1f}"
             )
             logger.info(f"{label} | {h['code']} {h['name']} | {msg}")
             if dedup_key not in sent_keys:
-                sent_keys.add(dedup_key)
-                if h["signal"] == "golden":
-                    if not status_60m_by_code.get(str(h["code"]).strip().upper(), {}).get("dmi_ok", True):
-                        logger.info(f"略過 {h['code']} {h['name']} Discord 金叉推薦（60m DMI 未符合多方或即將金叉條件）")
+                if is_oversold_hit:
+                    new_oversold_golden.append(h)
+                    pending_dedup_keys.add(dedup_key)
+                elif h["signal"] == "golden":
+                    norm_code = str(h["code"]).strip().upper()
+                    st_60m = status_60m_by_code.get(norm_code)
+                    if has_60m_snapshot and st_60m is None:
+                        logger.info(f"略過 {h['code']} {h['name']} Discord 金叉推薦（60m 指標資料缺失）")
+                        continue
+                    if st_60m and (not st_60m.get("dmi_ok", True) or st_60m.get("kd_bearish")):
+                        logger.info(f"略過 {h['code']} {h['name']} Discord 金叉推薦（60m 未符合多方或仍處於 K<D，待轉強後補發）")
                         continue
                     new_golden.append(h)
+                    pending_dedup_keys.add(dedup_key)
                 else:
                     new_death.append(h)
+                    pending_dedup_keys.add(dedup_key)
 
+        if new_oversold_golden:
+            high_priority_embeds.extend(
+                build_discord_embed_dicts(
+                    [],
+                    [],
+                    result["total_scanned"],
+                    result["scanned_at"],
+                    interval=interval,
+                    oversold_golden=new_oversold_golden,
+                )
+            )
         if new_golden or new_death:
-            embeds_to_send.extend(
+            normal_embeds.extend(
                 build_discord_embed_dicts(
                     new_golden,
                     new_death,
@@ -693,18 +969,24 @@ def scan_once(
                 )
             )
 
+    embeds_to_send = high_priority_embeds + normal_embeds
+
     if not dry_run:
         sync_dynamic_zone(
             api_base,
             bootstrap,
             golden_by_interval,
-            death_codes,
+            death_codes_60m,
             logger,
             status_60m_by_code=status_60m_by_code,
         )
 
     if embeds_to_send and not dry_run:
-        send_discord_embeds(embeds_to_send, logger=logger)
+        if send_discord_embeds(embeds_to_send, logger=logger):
+            sent_keys.update(pending_dedup_keys)
+            save_sent_keys(today_str, sent_keys)
+        else:
+            logger.warning("Discord 發送未完全成功，保留本次通知鍵待下輪重試。")
 
     return all_hits
 
@@ -723,8 +1005,9 @@ def main() -> None:
     log_path = str(base_dir / "data" / "kd60_monitor.log")
     logger = setup_logger(log_path)
 
-    sent_keys: set[tuple[str, str, str, str]] = set()
-    logger.info(f"啟動 60 分 KD / 日 KD Discord 監控外掛 (API={args.api}, 間隔={args.interval}s)")
+    today_str = datetime.now(TZ_TAIPEI).strftime("%Y-%m-%d")
+    sent_keys: set[tuple[str, str, str, str]] = load_sent_keys(today_str)
+    logger.info(f"啟動 60 分 KD / 日 KD Discord 監控外掛 (API={args.api}, 間隔={args.interval}s, 已載入當日去重鍵={len(sent_keys)})")
 
     if args.once:
         scan_once(args.api, logger, sent_keys, force=args.force, dry_run=args.dry_run, is_startup=True)

@@ -205,10 +205,10 @@ def test_kd60_monitor_60m_dmi_filter_and_state_eviction(tmp_path, monkeypatch):
     # Mock state file & HTTP calls for sync_dynamic_zone
     monkeypatch.setattr(kd60_monitor, "load_dynamic_state", lambda: {})
     monkeypatch.setattr(kd60_monitor, "save_dynamic_state", lambda s: None)
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, dict | None]] = []
 
     def fake_request(url, method="GET", body=None, timeout=10):
-        calls.append((method, url))
+        calls.append((method, url, body))
         return {}
 
     monkeypatch.setattr(kd60_monitor, "request_json", fake_request)
@@ -237,11 +237,14 @@ def test_kd60_monitor_60m_dmi_filter_and_state_eviction(tmp_path, monkeypatch):
         status_60m_by_code=status_60m,
     )
 
-    deleted = [u for m, u in calls if m == "DELETE"]
-    posted = [u for m, u in calls if m == "POST"]
+    deleted = [u for m, u, _ in calls if m == "DELETE"]
+    posted_codes = [b.get("code") for m, _, b in calls if m == "POST" and isinstance(b, dict)]
+    patched_orders = [b.get("codes") for m, _, b in calls if m == "PATCH" and isinstance(b, dict)]
     assert any("WEAK1" in u for u in deleted)
     assert not any("STRONG1" in u for u in deleted)
-    assert len(posted) == 1  # Only BULL_NEW added; DMI_BAD & WEAK1 (1d golden but 60m kd_bearish) blocked
+    assert [c for c in posted_codes if not c.startswith("/")] == ["BULL_NEW"]
+    assert kd60_monitor.DIVIDER_GOLDEN in posted_codes
+    assert patched_orders[-1][0] == kd60_monitor.DIVIDER_GOLDEN
     assert kd60_monitor.evaluate_60m_dmi_bullish([{"dmi_pdi": 20.0, "dmi_ndi": 20.5}]) == (False, True)
     assert kd60_monitor.evaluate_60m_dmi_bullish([{"dmi_pdi": 21.0, "dmi_ndi": 20.5}]) == (True, False)
 
@@ -318,3 +321,291 @@ def test_preopen_clear_dynamic_zone(tmp_path, monkeypatch):
     )
     assert len(calls) == 2 and all(m == "DELETE" for m, _ in calls)
     assert saved_states == [{"_cleared_date": "2026-12-04"}]
+
+
+def test_kd60_oversold_golden_priority_and_dynamic_zone_dividers(monkeypatch):
+    import logging
+
+    # 1. Threshold classification
+    assert kd60_monitor.classify_60m_oversold_golden(18.0, 19.5, 22.0, 20.5) == "oversold"
+    assert kd60_monitor.classify_60m_oversold_golden(21.0, 23.0, 26.0, 24.5) == "near_oversold"
+    assert kd60_monitor.classify_60m_oversold_golden(26.0, 28.0, 31.0, 29.0) is None
+    assert kd60_monitor.classify_60m_oversold_golden(None, 18.0, 22.0, 19.0) is None
+
+    # 2. High-priority Discord embed ordering & tags
+    embeds = kd60_monitor.build_discord_embed_dicts(
+        golden=[{"code": "2330", "name": "台積電", "bar_date": "12/17 10:00", "close": 1050, "prev_k": 40.0, "prev_d": 42.0, "curr_k": 45.0, "curr_d": 43.0}],
+        death=[],
+        total_scanned=50,
+        scanned_at="2026-12-17 10:05:00",
+        interval="60m",
+        oversold_golden=[
+            {"code": "2454", "name": "聯發科", "bar_date": "12/17 10:00", "close": 1300, "prev_k": 17.5, "prev_d": 19.0, "curr_k": 21.0, "curr_d": 19.8, "oversold_tier": "oversold"},
+            {"code": "2317", "name": "鴻海", "bar_date": "12/17 10:00", "close": 210, "prev_k": 22.0, "prev_d": 24.0, "curr_k": 26.0, "curr_d": 24.8, "oversold_tier": "near_oversold"},
+        ],
+    )
+    assert len(embeds) == 2
+    assert "高優先" in embeds[0]["title"]
+    assert "🔥[超賣]" in embeds[0]["description"]
+    assert "⚡[近超賣]" in embeds[0]["description"]
+    assert "黃金交叉" in embeds[1]["title"]
+
+    # 3. Dynamic zone: oversold bypasses DMI filter & eviction, placed under /超賣+黃叉 above /黃叉
+    state_box: dict[str, dict] = {
+        "KEEP_OS": {"intervals": ["60m"], "last_ts": 100.0, "oversold": True},
+    }
+    monkeypatch.setattr(kd60_monitor, "load_dynamic_state", lambda: dict(state_box))
+
+    def fake_save(s):
+        state_box.clear()
+        state_box.update(s)
+
+    monkeypatch.setattr(kd60_monitor, "save_dynamic_state", fake_save)
+
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def fake_request(url, method="GET", body=None, timeout=10):
+        calls.append((method, url, body))
+        return {}
+
+    monkeypatch.setattr(kd60_monitor, "request_json", fake_request)
+
+    bootstrap = {
+        "groups": [{"id": "g1", "name": "動態區", "items": [{"code": "KEEP_OS"}]}],
+        "pausedCodes": [],
+    }
+    golden_by_interval = {
+        "60m": [
+            {"code": "NEW_OS", "is_oversold_golden": True, "oversold_tier": "oversold"},
+            {"code": "NORM_OK", "is_oversold_golden": False, "oversold_tier": None},
+            {"code": "NORM_DMI_BAD", "is_oversold_golden": False, "oversold_tier": None},
+        ],
+        "1d": [],
+    }
+    status_60m = {
+        # KEEP_OS & NEW_OS have bearish DMI (-DI > +DI) but must NOT be evicted/blocked
+        "KEEP_OS": {"kd_bearish": False, "dmi_ok": False, "dmi_bearish": True},
+        "NEW_OS": {"kd_bearish": False, "dmi_ok": False, "dmi_bearish": True},
+        "NORM_OK": {"kd_bearish": False, "dmi_ok": True, "dmi_bearish": False},
+        "NORM_DMI_BAD": {"kd_bearish": False, "dmi_ok": False, "dmi_bearish": True},
+    }
+
+    kd60_monitor.sync_dynamic_zone(
+        "http://127.0.0.1:8000",
+        bootstrap,
+        golden_by_interval,
+        death_codes=set(),
+        logger=logging.getLogger("test"),
+        status_60m_by_code=status_60m,
+    )
+
+    posted_codes = [b.get("code") for m, _, b in calls if m == "POST" and isinstance(b, dict)]
+    patched_orders = [b.get("codes") for m, _, b in calls if m == "PATCH" and isinstance(b, dict)]
+    assert "NEW_OS" in posted_codes
+    assert "NORM_OK" in posted_codes
+    assert "NORM_DMI_BAD" not in posted_codes
+    assert kd60_monitor.DIVIDER_OVERSOLD_GOLDEN in posted_codes
+    assert kd60_monitor.DIVIDER_GOLDEN in posted_codes
+    assert patched_orders[-1] == [
+        kd60_monitor.DIVIDER_OVERSOLD_GOLDEN,
+        "NEW_OS",
+        "KEEP_OS",
+        kd60_monitor.DIVIDER_GOLDEN,
+        "NORM_OK",
+    ]
+
+    # 4. Evict all oversold stocks on death cross -> /超賣+黃叉 divider must be removed
+    calls.clear()
+    bootstrap_after = {
+        "groups": [
+            {
+                "id": "g1",
+                "name": "動態區",
+                "items": [
+                    {"code": kd60_monitor.DIVIDER_OVERSOLD_GOLDEN, "securityType": "DIVIDER"},
+                    {"code": "NEW_OS"},
+                    {"code": "KEEP_OS"},
+                    {"code": kd60_monitor.DIVIDER_GOLDEN, "securityType": "DIVIDER"},
+                    {"code": "NORM_OK"},
+                ],
+            }
+        ],
+        "pausedCodes": [],
+    }
+    kd60_monitor.sync_dynamic_zone(
+        "http://127.0.0.1:8000",
+        bootstrap_after,
+        {"60m": [], "1d": []},
+        death_codes={"NEW_OS", "KEEP_OS"},
+        logger=logging.getLogger("test"),
+        status_60m_by_code={"NORM_OK": {"kd_bearish": False, "dmi_ok": True, "dmi_bearish": False}},
+    )
+    deleted_urls = [u for m, u, _ in calls if m == "DELETE"]
+    assert any("NEW_OS" in u for u in deleted_urls)
+    assert any("KEEP_OS" in u for u in deleted_urls)
+    assert any("/items/divider?code=" in u for u in deleted_urls)
+    assert not any("NORM_OK" in u for u in deleted_urls)
+
+
+def test_kd60_monitor_bugfixes_sent_keys_1d_death_and_persistence(tmp_path, monkeypatch):
+    import logging
+
+    # 1. sent_keys persistence & cross-day auto-clear
+    sk_path = tmp_path / "kd60_sent_keys.json"
+    monkeypatch.setattr(kd60_monitor, "_sent_keys_path", lambda: sk_path)
+    k1 = ("60m", "2330", "12/17 10:00", "oversold_golden")
+    kd60_monitor.save_sent_keys("2026-12-17", {k1})
+    assert kd60_monitor.load_sent_keys("2026-12-17") == {k1}
+    assert kd60_monitor.load_sent_keys("2026-12-18") == set()
+
+    # 2. scan_once:
+    #    - DMI-blocked golden cross does NOT poison sent_keys; when DMI flips bullish next scan, it alerts!
+    #    - 1d death cross does NOT pass into sync_dynamic_zone's death_codes (60m-only eviction)
+    #    - Failed Discord send does NOT mark sent_keys
+    monkeypatch.setattr(kd60_monitor, "load_dynamic_state", lambda: {"_cleared_date": datetime.now(TZ_TW).strftime("%Y-%m-%d")})
+    monkeypatch.setattr(kd60_monitor, "save_dynamic_state", lambda s: None)
+    monkeypatch.setattr(
+        kd60_monitor,
+        "fetch_json",
+        lambda url, timeout=15: {
+            "marketCalendar": {"tw": {"isTradingDay": True, "badgeType": "open"}},
+            "groups": [{"id": "g1", "name": "動態區", "items": []}],
+            "pausedCodes": [],
+        },
+    )
+
+    sync_captured: list[set[str]] = []
+    monkeypatch.setattr(
+        kd60_monitor,
+        "sync_dynamic_zone",
+        lambda api_base, bootstrap, golden_by_interval, death_codes, logger, status_60m_by_code=None: sync_captured.append(set(death_codes)),
+    )
+
+    sent_batches: list[list[dict]] = []
+    send_should_succeed = {"ok": True}
+
+    def fake_send(embeds, logger=None):
+        sent_batches.append(embeds)
+        return send_should_succeed["ok"]
+
+    monkeypatch.setattr(kd60_monitor, "send_discord_embeds", fake_send)
+
+    dmi_state = {"ok": False}
+
+    def fake_scan(api_base, bootstrap, logger, interval, today_prefix, require_today_prefixes=None):
+        if interval == "60m":
+            return {
+                "total_scanned": 2,
+                "golden": [
+                    {
+                        "code": "2330",
+                        "name": "台積電",
+                        "signal": "golden",
+                        "bar_date": "12/17 10:00",
+                        "close": 1000,
+                        "prev_k": 40.0,
+                        "prev_d": 42.0,
+                        "curr_k": 45.0,
+                        "curr_d": 43.0,
+                        "oversold_tier": None,
+                        "is_oversold_golden": False,
+                    }
+                ],
+                "death": [],
+                "status_by_code": {
+                    "2330": {"kd_bearish": False, "dmi_ok": dmi_state["ok"], "dmi_bearish": not dmi_state["ok"]},
+                },
+                "scanned_at": "2026-12-17 10:05:00",
+                "interval": "60m",
+            }
+        # 1d has death cross on 2330 — must NOT be passed to sync_dynamic_zone's death_codes
+        return {
+            "total_scanned": 2,
+            "golden": [],
+            "death": [
+                {
+                    "code": "2330",
+                    "name": "台積電",
+                    "signal": "death",
+                    "bar_date": "2026-12-17",
+                    "close": 1000,
+                    "prev_k": 55.0,
+                    "prev_d": 54.0,
+                    "curr_k": 50.0,
+                    "curr_d": 53.0,
+                }
+            ],
+            "status_by_code": {},
+            "scanned_at": "2026-12-17 10:05:00",
+            "interval": "1d",
+        }
+
+    monkeypatch.setattr(kd60_monitor, "scan_kd_crosses", fake_scan)
+    sent_keys: set[tuple[str, str, str, str]] = set()
+    logger = logging.getLogger("test_bugfix")
+
+    # Round 1: 60m DMI not bullish yet -> 60m golden skipped, NOT added to sent_keys; 1d death sent but NOT passed to sync_dynamic_zone
+    kd60_monitor.scan_once("http://127.0.0.1:8000", logger, sent_keys, force=True)
+    assert sync_captured[-1] == set()  # 1d death cross excluded from dynamic zone eviction!
+    assert ("60m", "2330", "12/17 10:00", "golden") not in sent_keys
+
+    # Round 2: 60m DMI flips bullish, but Discord send fails -> still NOT added to sent_keys
+    dmi_state["ok"] = True
+    send_should_succeed["ok"] = False
+    sent_batches.clear()
+    kd60_monitor.scan_once("http://127.0.0.1:8000", logger, sent_keys, force=True)
+    assert len(sent_batches) == 1
+    assert ("60m", "2330", "12/17 10:00", "golden") not in sent_keys
+
+    # Round 3: Discord send succeeds -> retried and now recorded in sent_keys
+    send_should_succeed["ok"] = True
+    sent_batches.clear()
+    kd60_monitor.scan_once("http://127.0.0.1:8000", logger, sent_keys, force=True)
+    assert len(sent_batches) == 1
+    assert ("60m", "2330", "12/17 10:00", "golden") in sent_keys
+
+
+def test_kd60_monitor_edge_cases_stale_bar_kd_bearish_and_sent_keys_sync(tmp_path, monkeypatch):
+    # 1. Stale yesterday 13:00 bar must NOT trigger when require_today_prefixes is set for today
+    monkeypatch.setattr(
+        kd60_monitor,
+        "fetch_json",
+        lambda url, timeout=30: {
+            "name": "台積電",
+            "kline": [
+                {"date": "12/16 12:00", "close": 1000, "k": 18.0, "d": 19.0, "dmi_pdi": 22.0, "dmi_ndi": 18.0},
+                {"date": "12/16 13:00", "close": 1010, "k": 21.0, "d": 19.5, "dmi_pdi": 23.0, "dmi_ndi": 17.0},
+            ],
+        },
+    )
+    res_stale, _ = kd60_monitor._analyze_stock_kd_and_state(
+        "http://127.0.0.1:8000",
+        "2330",
+        "台積電",
+        interval="60m",
+        today_prefix=None,
+        require_today_prefixes=("2026-12-17", "12/17"),
+    )
+    assert res_stale is None
+
+    # Same bar allowed if it matches today
+    res_today, _ = kd60_monitor._analyze_stock_kd_and_state(
+        "http://127.0.0.1:8000",
+        "2330",
+        "台積電",
+        interval="60m",
+        today_prefix=None,
+        require_today_prefixes=("2026-12-16", "12/16"),
+    )
+    assert res_today is not None and res_today["is_oversold_golden"] is True
+
+    # 2. sync_sent_keys_for_today preserves same-day keys, clears on new day
+    sk_path = tmp_path / "kd60_sent_keys.json"
+    monkeypatch.setattr(kd60_monitor, "_sent_keys_path", lambda: sk_path)
+    k_today = ("60m", "2330", "12/17 10:00", "oversold_golden")
+    kd60_monitor.save_sent_keys("2026-12-17", {k_today})
+    mem_keys = {k_today}
+    kd60_monitor.sync_sent_keys_for_today("2026-12-17", mem_keys)
+    assert mem_keys == {k_today}  # Same day: NOT wiped
+    kd60_monitor.sync_sent_keys_for_today("2026-12-18", mem_keys)
+    assert mem_keys == set()  # New day: cleared
