@@ -461,7 +461,7 @@ button, input, select, textarea {
   color: var(--text-main);
   padding: 5px 10px;
   font-size: 13px;
-  width: 185px;
+  width: 370px;
   outline: none;
 }
 
@@ -536,6 +536,7 @@ button, input, select, textarea {
   font-weight: 700;
   color: var(--text-main);
   width: 50px;
+  flex-shrink: 0;
 }
 
 .dropdown-name {
@@ -549,6 +550,8 @@ button, input, select, textarea {
   background: var(--bg-hover);
   border-radius: 3px;
   color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Header Toast Notification - Fixed at top-right, completely separated from search */

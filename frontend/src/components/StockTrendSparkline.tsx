@@ -6,6 +6,8 @@ export interface StockTrendSparklineProps {
   low: number | null | undefined;
   last: number | null | undefined;
   previousClose: number | null | undefined;
+  intradayPoints?: IntradayPoint[];
+  isTradingDay?: boolean;
   width?: number;
   height?: number;
   name?: string;
@@ -18,12 +20,22 @@ export interface IntradayPoint {
   p: number; // 價格
 }
 
-// 全域記憶體分時歷史點位 (按日期隔離，盤中實時累積，隔日自動清空重置)
-export const stockIntradayStore = new Map<string, { date: string; points: IntradayPoint[] }>();
+// 全域記憶體分時歷史點位 (按日期與開盤前後會話隔離，由後端真實分時資料灌入，並於盤中實時追加最新價)
+export const stockIntradayStore = new Map<
+  string,
+  { date: string; sessionKey: string; points: IntradayPoint[]; isHydrated?: boolean }
+>();
 
+/** 判斷點位陣列是否屬於前一日殘留（例如盤中 09:05 卻出現 13:30 的 r=1.0 點位） */
+function isStalePointsForTrading(pts: IntradayPoint[], currentR: number): boolean {
+  if (pts.length === 0) return false;
+  const lastPt = pts[pts.length - 1];
+  // 容忍約 13 分鐘 (0.05 * 270 ≈ 13.5 分) 的裝置時鐘誤差；超過代表必為前一日盤後殘留
+  return lastPt.r > currentR + 0.05;
+}
 
 /** 取得當前台灣市場時間資訊與交易時段進度 (09:00 - 13:30) */
-function getTaiwanMarketProgress() {
+export function getTaiwanMarketProgress() {
   const now = new Date();
   const utc = now.getTime() + now.getTimezoneOffset() * 60000;
   const twNow = new Date(utc + 3600000 * 8);
@@ -47,19 +59,20 @@ function getTaiwanMarketProgress() {
   const duration = closeMin - openMin; // 270
 
   if (isWeekend) {
-    return { dateStr, progress: 1.0, isTrading: false, minutesIn: 270 };
+    return { dateStr, sessionKey: `${dateStr}:post`, progress: 1.0, isTrading: false, minutesIn: 270 };
   }
   if (currentMinutes < openMin) {
-    return { dateStr, progress: 0.0, isTrading: false, minutesIn: 0 };
+    // 盤前 (< 09:00) 使用獨立 :pre 會話鍵，確保 09:00 開盤瞬間自動清空昨日快取重畫
+    return { dateStr, sessionKey: `${dateStr}:pre`, progress: 0.0, isTrading: false, minutesIn: 0 };
   }
   if (currentMinutes >= closeMin) {
-    return { dateStr, progress: 1.0, isTrading: false, minutesIn: 270 };
+    return { dateStr, sessionKey: `${dateStr}:session`, progress: 1.0, isTrading: false, minutesIn: 270 };
   }
 
   // 盤中交易中：進度介於 0.02 (開盤剛起跑) 到 0.99 之間
   const elapsed = currentMinutes - openMin;
   const progress = Math.max(0.02, Math.min(0.99, elapsed / duration));
-  return { dateStr, progress, isTrading: true, minutesIn: Math.floor(elapsed) };
+  return { dateStr, sessionKey: `${dateStr}:session`, progress, isTrading: true, minutesIn: Math.floor(elapsed) };
 }
 
 export const StockTrendSparkline: React.FC<StockTrendSparklineProps> = ({
@@ -68,6 +81,8 @@ export const StockTrendSparkline: React.FC<StockTrendSparklineProps> = ({
   low,
   last,
   previousClose,
+  intradayPoints,
+  isTradingDay,
   width = 56,
   height = 22,
   name,
@@ -89,39 +104,79 @@ export const StockTrendSparkline: React.FC<StockTrendSparklineProps> = ({
     ? low
     : (o !== null && z !== null ? Math.min(o, z) : (z ?? y));
 
-  const { dateStr, progress, isTrading, minutesIn } = getTaiwanMarketProgress();
+  const { dateStr, sessionKey, progress, isTrading: rawIsTrading, minutesIn } = getTaiwanMarketProgress();
+  // 若後端明確標記今日為休市日 (國定假日/颱風假)，視為非交易中以完整呈現前一交易日走勢
+  const isTrading = isTradingDay === false ? false : rawIsTrading;
 
-  // 維護並取得今日盤中累計分時點位 (真實隨時間前進而向右延伸)
+  // 維護並取得今日真實分時點位 (優先採用後端真實分時資料，盤中即時追加最新成交價)
   const points = useMemo(() => {
-    if (!code || z === null) return [];
+    if (!code) return [];
 
+    const currentR = Math.round(progress * 1000) / 1000;
+
+    // 1. 若外部傳入後端真實分時點位，先驗證非昨日殘留資料後再作為基準並同步更新快取
+    const validIncomingPoints =
+      intradayPoints && intradayPoints.length > 0 && !(isTrading && isStalePointsForTrading(intradayPoints, currentR))
+        ? intradayPoints
+        : null;
+
+    if (validIncomingPoints) {
+      const merged: IntradayPoint[] = validIncomingPoints.map((pt) => ({ r: pt.r, p: pt.p }));
+      if (isTrading && z !== null) {
+        const lastPt = merged[merged.length - 1];
+        if (!lastPt || currentR > lastPt.r + 0.002) {
+          merged.push({ r: Math.max(lastPt ? lastPt.r + 0.001 : 0, currentR), p: z });
+        } else if (Math.abs(z - lastPt.p) > 0.001) {
+          merged[merged.length - 1] = { r: Math.max(lastPt.r, currentR), p: z };
+        }
+      }
+      stockIntradayStore.set(code, { date: dateStr, sessionKey, points: merged, isHydrated: true });
+      return merged;
+    }
+
+    // 2. 若記憶體已有當日同會話已回填的真實分時資料 (例如切換群組返回或已點開過走勢圖)
     let entry = stockIntradayStore.get(code);
-    if (!entry || entry.date !== dateStr) {
-      entry = { date: dateStr, points: [] };
+    if (
+      entry &&
+      entry.sessionKey === sessionKey &&
+      entry.isHydrated &&
+      entry.points.length > 0 &&
+      !(isTrading && isStalePointsForTrading(entry.points, currentR))
+    ) {
+      const merged = entry.points.map((pt) => ({ r: pt.r, p: pt.p }));
+      if (isTrading && z !== null) {
+        const lastPt = merged[merged.length - 1];
+        if (!lastPt || currentR > lastPt.r + 0.002) {
+          merged.push({ r: Math.max(lastPt ? lastPt.r + 0.001 : 0, currentR), p: z });
+        } else if (Math.abs(z - lastPt.p) > 0.001) {
+          merged[merged.length - 1] = { r: Math.max(lastPt.r, currentR), p: z };
+        }
+        entry.points = merged;
+      }
+      return merged;
+    }
+
+    // 3. 尚未取得後端分時資料前：僅使用真實收到的點位，絕不虛構 35% 高點 / 70% 低點
+    if (z === null) return [];
+
+    if (
+      !entry ||
+      entry.sessionKey !== sessionKey ||
+      (isTrading && isStalePointsForTrading(entry.points, currentR))
+    ) {
+      entry = { date: dateStr, sessionKey, points: [], isHydrated: false };
       stockIntradayStore.set(code, entry);
     }
 
     const pts = entry.points;
-    const currentR = Math.round(progress * 1000) / 1000;
     const openVal = o ?? z;
 
-    // 若今日此代號尚未記錄任何點位
     if (pts.length === 0) {
       pts.push({ r: 0, p: openVal });
-      if (progress > 0.06) {
-        // 中途進入（例如盤中 10 點才開啟頁面）：依據已知高低與現價自然插值過渡
-        const highVal = h ?? Math.max(openVal, z);
-        const lowVal = l ?? Math.min(openVal, z);
-        if (highVal !== openVal && highVal !== z) {
-          pts.push({ r: Math.round(currentR * 0.35 * 1000) / 1000, p: highVal });
-        }
-        if (lowVal !== openVal && lowVal !== z && lowVal !== highVal) {
-          pts.push({ r: Math.round(currentR * 0.7 * 1000) / 1000, p: lowVal });
-        }
+      if (currentR > 0) {
+        pts.push({ r: currentR, p: z });
       }
-      pts.push({ r: currentR, p: z });
     } else {
-      // 隨盤中跳價或時間推進實時追加/修正最新點位
       const lastPt = pts[pts.length - 1];
       const timeDelta = currentR - lastPt.r;
       const priceDelta = Math.abs(z - lastPt.p);
@@ -132,22 +187,10 @@ export const StockTrendSparkline: React.FC<StockTrendSparklineProps> = ({
         lastPt.p = z;
         lastPt.r = currentR;
       }
-
-      // 控制最大點數不超過 120 點，確保極致輕量
-      if (pts.length > 120) {
-        const first = pts[0];
-        const lastOne = pts[pts.length - 1];
-        const downsampled = pts.filter((_, idx) => idx % 2 === 0);
-        downsampled[0] = first;
-        if (downsampled[downsampled.length - 1] !== lastOne) {
-          downsampled.push(lastOne);
-        }
-        entry.points = downsampled;
-      }
     }
 
     return [...entry.points];
-  }, [code, dateStr, progress, z, o, h, l]);
+  }, [code, dateStr, sessionKey, progress, isTrading, z, o, intradayPoints]);
 
   // 若無充足資料可繪圖
   if ((z === null && y === null) || (points.length === 0 && z === null)) {
@@ -200,31 +243,13 @@ export const StockTrendSparkline: React.FC<StockTrendSparklineProps> = ({
     coords.push([coords[0][0] + 1, coords[0][1]]);
   }
 
-  // 採用平滑貝茲曲線
-  const buildSmoothPath = (pts: Array<[number, number]>) => {
+  // 採用真實折線路徑（與點開後的 StockTrendModal 一致，避免貝茲曲線過衝扭曲轉折點）
+  const buildPolylinePath = (pts: Array<[number, number]>) => {
     if (pts.length < 2) return '';
-    if (pts.length === 2) {
-      return `M ${pts[0][0]} ${pts[0][1]} L ${pts[1][0]} ${pts[1][1]}`;
-    }
-    let d = `M ${pts[0][0]} ${pts[0][1]}`;
-    const tension = 0.65;
-    for (let i = 0; i < pts.length - 1; i++) {
-      const p0 = i > 0 ? pts[i - 1] : pts[i];
-      const p1 = pts[i];
-      const p2 = pts[i + 1];
-      const p3 = i < pts.length - 2 ? pts[i + 2] : p2;
-
-      const cp1x = Math.round((p1[0] + ((p2[0] - p0[0]) / 6) * tension) * 10) / 10;
-      const cp1y = Math.round((p1[1] + ((p2[1] - p0[1]) / 6) * tension) * 10) / 10;
-      const cp2x = Math.round((p2[0] - ((p3[0] - p1[0]) / 6) * tension) * 10) / 10;
-      const cp2y = Math.round((p2[1] - ((p3[1] - p1[1]) / 6) * tension) * 10) / 10;
-
-      d += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${p2[0]} ${p2[1]}`;
-    }
-    return d;
+    return pts.map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt[0]} ${pt[1]}`).join(' ');
   };
 
-  const lineD = buildSmoothPath(coords);
+  const lineD = buildPolylinePath(coords);
   const firstX = coords[0][0];
   const lastX = coords[coords.length - 1][0];
   const lastY = coords[coords.length - 1][1];

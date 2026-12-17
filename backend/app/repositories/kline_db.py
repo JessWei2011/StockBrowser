@@ -291,6 +291,32 @@ def get_daily_bars(
     return [dict(r) for r in rows]
 
 
+def get_daily_bars_batch(
+    codes: Iterable[str],
+    limit_per_code: int = 70,
+    db_path: Optional[Path] = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Batch-fetch latest 1D bars for multiple symbols using a single SQLite connection."""
+    canon_codes = list(dict.fromkeys(canonicalize_kline_code(c) for c in codes if c))
+    if not canon_codes:
+        return {}
+    result: dict[str, list[dict[str, Any]]] = {}
+    with get_kline_db_connection(db_path) as conn:
+        sql = """
+            SELECT bar_date, close
+            FROM hist_daily
+            WHERE code = ?
+            ORDER BY bar_date DESC
+            LIMIT ?;
+        """
+        for canon in canon_codes:
+            rows = conn.execute(sql, (canon, limit_per_code)).fetchall()
+            if rows:
+                # Reverse to ascending by bar_date
+                result[canon] = [{"bar_date": r["bar_date"], "close": float(r["close"])} for r in reversed(rows)]
+    return result
+
+
 def get_60m_bars(
     code: str,
     limit: int = M60_RETENTION_LIMIT,

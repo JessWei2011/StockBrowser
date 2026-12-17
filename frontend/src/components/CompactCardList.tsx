@@ -300,7 +300,9 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
               <div className="flat-metric-item flat-metric-extra">
                 {!isEtfOrBond ? (() => {
                   const ind = indicators[item.code];
-                  const currP = (q?.last && q.last > 0) ? q.last : ((prev && prev > 0) ? prev : null);
+                  const currP = (q?.last && q.last > 0)
+                    ? q.last
+                    : ((prev && prev > 0) ? prev : ((ind?.lastClose && ind.lastClose > 0) ? ind.lastClose : null));
                   const sortedMaTags = getSortedRealtimeMaTags(ind, currP);
 
                   return (

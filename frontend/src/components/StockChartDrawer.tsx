@@ -35,6 +35,17 @@ interface StockChartDrawerProps {
 }
 
 type TabKey = 'chips' | 'margin' | 'holders' | 'kd' | 'rsi' | 'dmi';
+type DailyChartStyle = 'candlestick' | 'line';
+
+const DAILY_CHART_STYLE_STORAGE_KEY = 'stock_browser_daily_chart_style';
+
+function loadSavedDailyChartStyle(): DailyChartStyle {
+  try {
+    return localStorage.getItem(DAILY_CHART_STYLE_STORAGE_KEY) === 'line' ? 'line' : 'candlestick';
+  } catch {
+    return 'candlestick';
+  }
+}
 
 /** 計算標準 DMI(14) 趨向指標 (+DI, -DI, ADX) */
 function getCalculatedDMI(kline: KlineBar[], period = 14) {
@@ -395,7 +406,16 @@ const StockChartDrawerInner: React.FC<StockChartDrawerProps> = ({
   const [marginSubMode, setMarginSubMode] = useState<'maintenance' | 'balance'>('balance');
   const [kdPeriod, setKdPeriod] = useState<KdPeriod>('daily');
   const [klineInterval, setKlineInterval] = useState<'1d' | '60m'>(defaultInterval);
+  const [dailyChartStyle, setDailyChartStyle] = useState<DailyChartStyle>(loadSavedDailyChartStyle);
   const [intervalNotice, setIntervalNotice] = useState<string | null>(null);
+  const handleSelectDailyChartStyle = (style: DailyChartStyle) => {
+    setDailyChartStyle(style);
+    try {
+      localStorage.setItem(DAILY_CHART_STYLE_STORAGE_KEY, style);
+    } catch {
+      // ignore storage errors
+    }
+  };
   const supports60m = Boolean(code);
   const canLiveUpdate = resolveIsChartLiveWindow(isChartLiveWindow, twMarketCalendar);
   const isTwIndex = Boolean(
@@ -585,7 +605,9 @@ const StockChartDrawerInner: React.FC<StockChartDrawerProps> = ({
     const expandedDates = kline.map((k) => k.date).concat(new Array(BUFFER_DAYS).fill(''));
 
     // ECharts K線格式: [open, close, lowest, highest]
+    const isDailyCloseLine = klineInterval === '1d' && dailyChartStyle === 'line';
     const candles = kline.map((k) => [k.open, k.close, k.low, k.high]);
+    const closeLine = kline.map((k) => k.close);
     const volumes = kline.map((k) => ({
       value: k.volume,
       itemStyle: {
@@ -736,19 +758,44 @@ const StockChartDrawerInner: React.FC<StockChartDrawerProps> = ({
         },
       ],
       series: [
-        {
-          name: 'K線',
-          type: 'candlestick',
-          data: candles,
-          z: 3, // 確保 K 棒實體與上下影線圖層置於背景格線與軸線之上，清晰無任何遮蔽
-          barMaxWidth: 45, // 放大時單根 K 棒最大寬度，呈現超清晰粗厚實體與影線
-          itemStyle: {
-            color: upColor,
-            color0: downColor,
-            borderColor: upColor,
-            borderColor0: downColor,
-          },
-        },
+        isDailyCloseLine
+          ? {
+              name: '收盤線',
+              type: 'line',
+              data: closeLine,
+              smooth: false,
+              showSymbol: false,
+              symbol: 'circle',
+              symbolSize: 5,
+              z: 5,
+              lineStyle: {
+                width: 2.2,
+                color: isDark ? '#f8fafc' : '#1d4ed8',
+              },
+              itemStyle: {
+                color: isDark ? '#f8fafc' : '#1d4ed8',
+              },
+              areaStyle: {
+                origin: 'start',
+                color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                  { offset: 0, color: isDark ? 'rgba(56, 189, 248, 0.24)' : 'rgba(37, 99, 235, 0.18)' },
+                  { offset: 1, color: isDark ? 'rgba(56, 189, 248, 0.01)' : 'rgba(37, 99, 235, 0.01)' },
+                ]),
+              },
+            }
+          : {
+              name: 'K線',
+              type: 'candlestick',
+              data: candles,
+              z: 3, // 確保 K 棒實體與上下影線圖層置於背景格線與軸線之上，清晰無任何遮蔽
+              barMaxWidth: 45, // 放大時單根 K 棒最大寬度，呈現超清晰粗厚實體與影線
+              itemStyle: {
+                color: upColor,
+                color0: downColor,
+                borderColor: upColor,
+                borderColor0: downColor,
+              },
+            },
         {
           name: 'MA5',
           type: 'line',
@@ -827,7 +874,7 @@ const StockChartDrawerInner: React.FC<StockChartDrawerProps> = ({
       ],
     };
 
-    const structKey = `${data.code}|${klineInterval}|${theme}|${kline.length}`;
+    const structKey = `${data.code}|${klineInterval}|${isDailyCloseLine ? 'line' : 'candlestick'}|${theme}|${kline.length}`;
     const shouldReplace = mainStructKeyRef.current !== structKey;
     mainStructKeyRef.current = structKey;
     try {
@@ -889,7 +936,7 @@ const StockChartDrawerInner: React.FC<StockChartDrawerProps> = ({
       chart.off('datazoom', handleDataZoom);
       window.removeEventListener('resize', handleResize);
     };
-  }, [liveMergedData, theme, isOpen]);
+  }, [liveMergedData, theme, isOpen, klineInterval, dailyChartStyle]);
 
   // 3. 次圖（Tab 切換：三大法人籌碼 / 融資融券主力 / 大戶持股比例）
   useEffect(() => {
@@ -1980,6 +2027,26 @@ const StockChartDrawerInner: React.FC<StockChartDrawerProps> = ({
                 </button>
               )}
             </div>
+            {klineInterval === '1d' && (
+              <div className="margin-submode-toggles" style={{ flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className={`margin-submode-btn ${dailyChartStyle === 'candlestick' ? 'active' : ''}`}
+                  onClick={() => handleSelectDailyChartStyle('candlestick')}
+                  title="以傳統 K 線顯示日線"
+                >
+                  K線
+                </button>
+                <button
+                  type="button"
+                  className={`margin-submode-btn ${dailyChartStyle === 'line' ? 'active' : ''}`}
+                  onClick={() => handleSelectDailyChartStyle('line')}
+                  title="以收盤價面積線顯示日線"
+                >
+                  收盤線
+                </button>
+              </div>
+            )}
             {!isStandalone && (
               <button
                 type="button"

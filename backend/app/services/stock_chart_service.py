@@ -1338,11 +1338,12 @@ def get_stock_ma_summary(code: str) -> Optional[dict]:
     return summary
 
 def get_multiple_stocks_ma_summary(codes: list[str]) -> dict[str, dict]:
-    """批次獲取多檔股票 MA 指標 (利用多執行緒池並行解析 HTML 報告)"""
+    """批次獲取多檔股票 MA 指標（kline_db 模式採單連線批次查詢，避免多執行緒搶開 SQLite FD）"""
     from concurrent.futures import ThreadPoolExecutor
+    from backend.app.settings import settings
 
     res = {}
-    valid_codes = list(codes)
+    valid_codes = [c for c in dict.fromkeys(codes) if c and not c.startswith("/")]
     
     # 快速命中記憶體快取
     uncached = []
@@ -1359,6 +1360,79 @@ def get_multiple_stocks_ma_summary(codes: list[str]) -> dict[str, dict]:
     if not uncached:
         return res
 
+    if settings.USE_KLINE_DB_PIPELINE:
+        from datetime import timezone as _tz, timedelta as _td
+        from backend.app.repositories.kline_db import canonicalize_kline_code, get_daily_bars_batch
+        from backend.app.services.kline_aggregator import kline_aggregator
+        from backend.app.services.quote_store import quote_store
+
+        today_tw = datetime.now(_tz(_td(hours=8))).strftime("%Y-%m-%d")
+        # 過濾掉美股指數（保留原本路徑）
+        db_codes = [c for c in uncached if not (c in INDEX_CODE_MAP and INDEX_CODE_MAP[c][0] in _US_INDEX_MKTS)]
+        fallback_codes = [c for c in uncached if c not in db_codes]
+
+        try:
+            batch_rows = get_daily_bars_batch(db_codes, limit_per_code=70)
+        except Exception as e:
+            logger.warning(f"Batch MA DB query failed, falling back per-symbol: {e}")
+            batch_rows = {}
+            fallback_codes = uncached
+            db_codes = []
+
+        # 一次鎖定讀取報價名稱，減少鎖競爭
+        name_map: dict[str, str] = {}
+        try:
+            with quote_store._lock:
+                for c in db_codes:
+                    canon = canonicalize_kline_code(c)
+                    q_obj = quote_store._quotes.get(canon)
+                    if q_obj and q_obj.name:
+                        name_map[canon] = q_obj.name
+        except Exception:
+            pass
+
+        def _calc_ma(closes: list[float], period: int) -> Optional[float]:
+            if len(closes) < period:
+                return None
+            return round(sum(closes[-period:]) / period, 2)
+
+        for c in db_codes:
+            canon = canonicalize_kline_code(c)
+            merged: dict[str, float] = {}
+            for row in batch_rows.get(canon, []):
+                dt_key = row.get("bar_date")
+                if dt_key:
+                    merged[dt_key] = float(row["close"])
+            hot_daily, _ = kline_aggregator.get_hot_bars(canon)
+            if hot_daily and hot_daily.get("date"):
+                merged[hot_daily["date"]] = float(hot_daily["close"])
+
+            if not merged:
+                _ma_cache[c] = (now_ts, None)
+                continue
+
+            sorted_dates = sorted(merged.keys())
+            closes = [merged[d] for d in sorted_dates]
+            recent_closes = [merged[d] for d in sorted_dates if d < today_tw][-59:]
+            stock_name = INDEX_CODE_MAP[canon][1] if canon in INDEX_CODE_MAP else name_map.get(canon, canon)
+
+            summary = {
+                "code": c,
+                "name": stock_name,
+                "ma5": _calc_ma(closes, 5),
+                "ma10": _calc_ma(closes, 10),
+                "ma20": _calc_ma(closes, 20),
+                "ma60": _calc_ma(closes, 60),
+                "lastClose": closes[-1],
+                "recentCloses": recent_closes,
+            }
+            _ma_cache[c] = (now_ts, summary)
+            res[c] = summary
+
+        if not fallback_codes:
+            return res
+        uncached = fallback_codes
+
     def _fetch_one(c: str):
         try:
             return c, get_stock_ma_summary(c)
@@ -1374,7 +1448,234 @@ def get_multiple_stocks_ma_summary(codes: list[str]) -> dict[str, dict]:
     return res
 
 
-_intraday_cache: dict[str, tuple[float, dict]] = {}
+_intraday_cache: dict[str, tuple[float, str, dict]] = {}
+_sparkline_cache: dict[str, tuple[float, str, list[dict]]] = {}
+_sparkline_cache_lock = threading.Lock()
+
+
+def _tw_now_dt() -> datetime:
+    from datetime import timezone
+    return datetime.now(timezone(timedelta(hours=8)))
+
+
+def _is_tw_trading_window(tw_dt: datetime) -> bool:
+    if tw_dt.weekday() >= 5:
+        return False
+    mins = tw_dt.hour * 60 + tw_dt.minute
+    return 535 <= mins <= 820  # 08:55 ~ 13:40
+
+
+def _get_intraday_session_context(tw_dt: Optional[datetime] = None) -> tuple[str, bool, Optional[date], bool]:
+    """
+    判定當前台灣時間的分時走勢會話上下文：
+    回傳 (session_key, require_today, target_date, is_trading_day_today)
+    - 交易日 09:00 起（含盤中與當日盤後）：require_today=True，嚴格只取今日日期之分時 K 棒，
+      避免開盤初期 yfinance period='1d' 回傳前一日 09:00~13:30 走勢導致縮圖未清空重畫。
+    - 盤前 (< 09:00) 或休市日（週末/國定假日/颱風假）：require_today=False，允許顯示最近一個交易日全日走勢。
+    """
+    now = tw_dt if tw_dt is not None else _tw_now_dt()
+    tw_date = now.date()
+    tw_date_str = tw_date.strftime("%Y-%m-%d")
+    try:
+        from backend.app.services.market_calendar_service import is_tw_trading_day
+        is_trading_day_today = bool(is_tw_trading_day(tw_date))
+    except Exception:
+        is_trading_day_today = now.weekday() < 5
+
+    mins = now.hour * 60 + now.minute
+    require_today = is_trading_day_today and mins >= 540  # 09:00 起視為進入今日交易會話
+    target_date: Optional[date] = tw_date if require_today else None
+    session_key = f"{tw_date_str}:{'today' if require_today else 'prev'}"
+    return session_key, require_today, target_date, is_trading_day_today
+
+
+def _time_str_to_progress(t_str: str) -> float:
+    parts = t_str.split(":")
+    if len(parts) < 2:
+        return 0.0
+    total_mins = int(parts[0]) * 60 + int(parts[1])
+    return round(max(0.0, min(1.0, (total_mins - 540) / 270.0)), 3)
+
+
+def _extract_sparkline_points_from_df(df, target_date: Optional[date] = None) -> list[dict]:
+    """將 yfinance 分時 DataFrame 轉換為精簡縮圖點位 [{r, p}, ...]"""
+    if df is None or getattr(df, "empty", True):
+        return []
+    if "Close" not in df.columns:
+        return []
+
+    from datetime import timezone
+    tw_tz = timezone(timedelta(hours=8))
+    parsed_rows: list[tuple[datetime, float]] = []
+    for ts_idx, row in df.iterrows():
+        try:
+            close_val = row["Close"]
+            if close_val is None:
+                continue
+            close_f = float(close_val)
+            if close_f != close_f or close_f <= 0:  # NaN or non-positive
+                continue
+            dt = ts_idx.to_pydatetime() if hasattr(ts_idx, "to_pydatetime") else ts_idx
+            if getattr(dt, "tzinfo", None) is not None:
+                dt = dt.astimezone(tw_tz)
+            parsed_rows.append((dt, close_f))
+        except Exception:
+            continue
+
+    if not parsed_rows:
+        return []
+
+    # 嚴格依日期隔離：若要求今日 (target_date)，丟棄所有非今日 (如昨日收盤前) 的 K 棒；
+    # 若未指定 (盤前/休市日)，僅保留 DataFrame 中最新單一交易日，避免跨日混疊。
+    keep_date = target_date if target_date is not None else max(dt.date() for dt, _ in parsed_rows)
+
+    pts: list[dict] = []
+    for dt, close_f in parsed_rows:
+        if dt.date() != keep_date:
+            continue
+        total_mins = dt.hour * 60 + dt.minute
+        r = round(max(0.0, min(1.0, (total_mins - 540) / 270.0)), 3)
+        p = round(close_f, 2)
+        if pts and pts[-1]["r"] == r:
+            pts[-1]["p"] = p
+        else:
+            pts.append({"r": r, "p": p})
+
+    pts.sort(key=lambda item: item["r"])
+    return pts
+
+
+def _batch_download_sparklines(
+    symbol_to_code: dict[str, str],
+    target_date: Optional[date] = None,
+) -> dict[str, list[dict]]:
+    """使用 yfinance 單次批次下載多檔當日 5m 分時走勢並解析為縮圖點位"""
+    if not symbol_to_code:
+        return {}
+
+    import pandas as pd
+    import yfinance as yf
+
+    symbols = list(symbol_to_code.keys())
+    extracted: dict[str, list[dict]] = {}
+    try:
+        df = yf.download(
+            tickers=symbols,
+            period="1d",
+            interval="5m",
+            group_by="ticker",
+            auto_adjust=False,
+            progress=False,
+            threads=True,
+        )
+    except Exception as e:
+        logger.warning(f"Batch sparkline yf.download failed for {len(symbols)} symbols: {e}")
+        return extracted
+
+    if df is None or df.empty:
+        return extracted
+
+    is_multi = isinstance(df.columns, pd.MultiIndex)
+    level0 = set(df.columns.get_level_values(0)) if is_multi else set()
+    level1 = set(df.columns.get_level_values(1)) if is_multi else set()
+
+    for sym, code in symbol_to_code.items():
+        try:
+            sub_df = None
+            if is_multi:
+                if sym in level0:
+                    sub_df = df[sym]
+                elif sym in level1:
+                    sub_df = df.xs(sym, axis=1, level=1)
+            elif len(symbols) == 1:
+                sub_df = df
+
+            pts = _extract_sparkline_points_from_df(sub_df, target_date=target_date)
+            if pts:
+                extracted[code] = pts
+        except Exception as e:
+            logger.debug(f"Sparkline extract failed for {sym}: {e}")
+    return extracted
+
+
+def get_batch_intraday_sparklines(codes: list[str]) -> dict:
+    """
+    批次獲取多檔個股當日真實分時走勢縮圖點位 (09:00 ~ 13:30)。
+    - 使用 5 分鐘級真實分時資料，確保縮圖趨勢與點開後的走勢圖一致。
+    - 具備記憶體快取（盤中 60 秒、盤後 300 秒），並依交易日與開盤前後會話隔離快取。
+    """
+    tw_now = _tw_now_dt()
+    tw_date_str = tw_now.strftime("%Y-%m-%d")
+    session_key, _require_today, target_date, is_trading_day_today = _get_intraday_session_context(tw_now)
+    ttl = 60.0 if _is_tw_trading_window(tw_now) else 300.0
+    now_ts = time.time()
+
+    clean_codes: list[str] = []
+    seen: set[str] = set()
+    for raw in codes:
+        c = raw.strip()
+        if not c or c.startswith("/") or c in seen:
+            continue
+        seen.add(c)
+        clean_codes.append(c)
+        if len(clean_codes) >= 80:
+            break
+
+    result_map: dict[str, list[dict]] = {}
+    missing_codes: list[str] = []
+
+    with _sparkline_cache_lock:
+        for c in clean_codes:
+            cached = _sparkline_cache.get(c)
+            if cached and cached[1] == session_key and (now_ts - cached[0]) < ttl:
+                result_map[c] = cached[2]
+            else:
+                missing_codes.append(c)
+
+    if missing_codes:
+        # 查詢每檔個股已知交易所，決定優先 .TW 或 .TWO
+        from backend.app.services.quote_store import quote_store
+        exchanges: dict[str, str] = {}
+        with quote_store._lock:
+            for c in missing_codes:
+                q_obj = quote_store._quotes.get(c)
+                exchanges[c] = (q_obj.exchange if q_obj and q_obj.exchange else "TSE").upper()
+
+        primary_map: dict[str, str] = {}
+        fallback_map: dict[str, str] = {}
+        for c in missing_codes:
+            if exchanges.get(c) == "OTC":
+                primary_map[f"{c}.TWO"] = c
+                fallback_map[f"{c}.TW"] = c
+            else:
+                primary_map[f"{c}.TW"] = c
+                fallback_map[f"{c}.TWO"] = c
+
+        fetched = _batch_download_sparklines(primary_map, target_date=target_date)
+
+        # 對未抓到資料的個股嘗試另一市場後綴 (例如櫃買/上市判斷尚無 quote 時)
+        retry_map = {sym: c for sym, c in fallback_map.items() if c not in fetched}
+        if retry_map:
+            retry_fetched = _batch_download_sparklines(retry_map, target_date=target_date)
+            fetched.update(retry_fetched)
+
+        with _sparkline_cache_lock:
+            for c in missing_codes:
+                pts = fetched.get(c, [])
+                if pts:
+                    _sparkline_cache[c] = (now_ts, session_key, pts)
+                else:
+                    # 空結果僅短暫快取 20 秒，避免開盤初期網路延遲時長時間無圖，同時防止頻繁重打
+                    _sparkline_cache[c] = (now_ts - ttl + 20.0, session_key, [])
+                result_map[c] = pts
+
+    return {
+        "date": tw_date_str,
+        "sessionKey": session_key,
+        "isTradingDay": is_trading_day_today,
+        "sparklines": result_map,
+    }
+
 
 def get_stock_intraday_trend(code: str) -> dict:
     """
@@ -1382,10 +1683,12 @@ def get_stock_intraday_trend(code: str) -> dict:
     優先從 yfinance 獲取當日 1m K 線，並整合 quote_store 即時現價與昨收基準價。
     快取時間為 15 秒，以降低對外部請求頻率並維持即時性。
     """
+    tw_now = _tw_now_dt()
+    session_key, _require_today, target_date, _is_trading_day_today = _get_intraday_session_context(tw_now)
     now_ts = time.time()
     if code in _intraday_cache:
-        ts, cached_data = _intraday_cache[code]
-        if now_ts - ts < 15:
+        ts, cached_session, cached_data = _intraday_cache[code]
+        if cached_session == session_key and now_ts - ts < 15:
             return cached_data
 
     from backend.app.services.quote_store import quote_store
@@ -1400,6 +1703,8 @@ def get_stock_intraday_trend(code: str) -> dict:
     curr_price = (quote_obj.last if quote_obj and quote_obj.last and quote_obj.last > 0 else None)
     tot_vol = getattr(quote_obj, "totalVolume", getattr(quote_obj, "total_volume", None))
 
+    from datetime import timezone
+    tw_tz = timezone(timedelta(hours=8))
 
     points = []
     suffixes = [".TWO", ".TW"] if exchange == "OTC" else [".TW", ".TWO"]
@@ -1410,10 +1715,21 @@ def get_stock_intraday_trend(code: str) -> dict:
                 ticker = yf.Ticker(f"{code}{s}")
                 df = ticker.history(period="1d", interval="1m")
                 if df is not None and not df.empty:
+                    parsed_1m = []
                     for ts_idx, row in df.iterrows():
+                        dt = ts_idx.to_pydatetime() if hasattr(ts_idx, "to_pydatetime") else ts_idx
+                        if getattr(dt, "tzinfo", None) is not None:
+                            dt = dt.astimezone(tw_tz)
+                        parsed_1m.append((dt, row))
+                    if not parsed_1m:
+                        continue
+                    keep_date = target_date if target_date is not None else max(dt.date() for dt, _ in parsed_1m)
+                    for dt, row in parsed_1m:
+                        if dt.date() != keep_date:
+                            continue
                         p = round(float(row["Close"]), 2)
                         v = int(row["Volume"]) if "Volume" in row and row["Volume"] > 0 else 0
-                        t_str = ts_idx.strftime("%H:%M")
+                        t_str = dt.strftime("%H:%M")
                         points.append({
                             "time": t_str,
                             "price": p,
@@ -1422,7 +1738,8 @@ def get_stock_intraday_trend(code: str) -> dict:
                             "low": round(float(row["Low"]), 2),
                             "open": round(float(row["Open"]), 2),
                         })
-                    break
+                    if points:
+                        break
             except Exception:
                 continue
     except Exception as e:
@@ -1441,7 +1758,18 @@ def get_stock_intraday_trend(code: str) -> dict:
         "points": points,
         "updatedAt": datetime.now().isoformat(),
     }
-    _intraday_cache[code] = (now_ts, result)
+    _intraday_cache[code] = (now_ts, session_key, result)
+    if points:
+        spark_pts: list[dict] = []
+        for pt in points:
+            r = _time_str_to_progress(pt["time"])
+            p = pt["price"]
+            if spark_pts and spark_pts[-1]["r"] == r:
+                spark_pts[-1]["p"] = p
+            else:
+                spark_pts.append({"r": r, "p": p})
+        with _sparkline_cache_lock:
+            _sparkline_cache[code] = (now_ts, session_key, spark_pts)
     return result
 
 

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useId, useMemo, useCallback } from 'react';
 import type { QuoteState, StockIntradayPoint } from '../types';
 import { fetchStockIntraday } from '../services/api';
-import { stockIntradayStore } from './StockTrendSparkline';
+import { stockIntradayStore, getTaiwanMarketProgress } from './StockTrendSparkline';
 
 interface StockTrendModalProps {
   isOpen: boolean;
@@ -131,6 +131,14 @@ const StockTrendModalContent: React.FC<StockTrendModalProps> = ({
       const data = await fetchStockIntraday(code);
       if (data && Array.isArray(data.points) && data.points.length > 0) {
         setIntradayPoints(data.points);
+        // 同步將真實 1m 點位寫入縮圖記憶體快取，保持縮圖與詳情完全一致
+        const { dateStr, sessionKey } = getTaiwanMarketProgress();
+        stockIntradayStore.set(code, {
+          date: dateStr,
+          sessionKey,
+          points: data.points.map((pt) => ({ r: timeToProgress(pt.time), p: pt.price })),
+          isHydrated: true,
+        });
       }
     } catch (e) {
       console.warn(`[StockTrendModal] Failed to fetch 1m intraday for ${code}:`, e);
@@ -235,8 +243,10 @@ const StockTrendModalContent: React.FC<StockTrendModalProps> = ({
         }
       }
     } else {
-      // 若後端 1m 數據尚未返回或離線，使用記憶體中累積的點位
-      const stored = stockIntradayStore.get(code)?.points || [];
+      // 若後端 1m 數據尚未返回或離線，僅使用當日同會話記憶體中累積的點位
+      const { sessionKey } = getTaiwanMarketProgress();
+      const storedEntry = stockIntradayStore.get(code);
+      const stored = storedEntry && storedEntry.sessionKey === sessionKey ? storedEntry.points : [];
       if (stored.length > 0) {
         for (const pt of stored) {
           const totalMins = Math.round(pt.r * 270);

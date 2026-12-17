@@ -70,3 +70,67 @@ def test_backfill_skips_zero_volume_holiday_bars():
     backfill_missing_kline_bars("2330", bars)
     dates = [b.date for b in bars]
     assert "10/23" not in dates, "10/23 為休市日且成交量為 0，嚴禁畫入 K 線圖"
+
+
+def test_extract_sparkline_points_rejects_yesterday_bars_on_target_date():
+    import pandas as pd
+    from datetime import timezone, timedelta
+    from backend.app.services.stock_chart_service import _extract_sparkline_points_from_df
+
+    tw_tz = timezone(timedelta(hours=8))
+    # 模擬剛開盤時 yfinance period='1d' 仍回傳昨日 09:00~13:30 分時資料
+    yesterday_idx = pd.DatetimeIndex([
+        datetime(2026, 12, 16, 9, 0, tzinfo=tw_tz),
+        datetime(2026, 12, 16, 11, 15, tzinfo=tw_tz),
+        datetime(2026, 12, 16, 13, 30, tzinfo=tw_tz),
+    ])
+    df_yesterday = pd.DataFrame({"Close": [100.0, 102.0, 105.0]}, index=yesterday_idx)
+
+    # 今日開盤後指定 target_date=今日：必須回傳空列表，絕不可把昨日 13:30 當成今日走勢
+    pts_today = _extract_sparkline_points_from_df(df_yesterday, target_date=date(2026, 12, 17))
+    assert pts_today == []
+
+    # 盤前/休市日不指定 target_date：應保留最新交易日全日點位
+    pts_prev = _extract_sparkline_points_from_df(df_yesterday, target_date=None)
+    assert len(pts_prev) == 3
+    assert pts_prev[0]["r"] == 0.0
+    assert pts_prev[-1]["r"] == 1.0
+
+    # 混合昨日與今日資料時：指定今日僅取今日，不指定亦只取最新單日避免跨日混疊
+    mixed_idx = pd.DatetimeIndex([
+        datetime(2026, 12, 16, 13, 25, tzinfo=tw_tz),
+        datetime(2026, 12, 16, 13, 30, tzinfo=tw_tz),
+        datetime(2026, 12, 17, 9, 0, tzinfo=tw_tz),
+        datetime(2026, 12, 17, 9, 5, tzinfo=tw_tz),
+    ])
+    df_mixed = pd.DataFrame({"Close": [104.0, 105.0, 106.0, 107.0]}, index=mixed_idx)
+    pts_mixed_today = _extract_sparkline_points_from_df(df_mixed, target_date=date(2026, 12, 17))
+    assert pts_mixed_today == [{"r": 0.0, "p": 106.0}, {"r": 0.019, "p": 107.0}]
+    pts_mixed_latest = _extract_sparkline_points_from_df(df_mixed, target_date=None)
+    assert pts_mixed_latest == [{"r": 0.0, "p": 106.0}, {"r": 0.019, "p": 107.0}]
+
+
+def test_intraday_session_context_flips_at_market_open(monkeypatch):
+    from datetime import timezone, timedelta
+    from backend.app.services import market_calendar_service
+    from backend.app.services.stock_chart_service import _get_intraday_session_context
+
+    monkeypatch.setattr(market_calendar_service, "is_tw_trading_day", lambda d: True)
+    tw_tz = timezone(timedelta(hours=8))
+
+    pre_key, pre_req, pre_target, pre_td = _get_intraday_session_context(
+        datetime(2026, 12, 17, 8, 59, tzinfo=tw_tz)
+    )
+    assert pre_key == "2026-12-17:prev"
+    assert pre_req is False
+    assert pre_target is None
+    assert pre_td is True
+
+    open_key, open_req, open_target, open_td = _get_intraday_session_context(
+        datetime(2026, 12, 17, 9, 0, tzinfo=tw_tz)
+    )
+    assert open_key == "2026-12-17:today"
+    assert open_req is True
+    assert open_target == date(2026, 12, 17)
+    assert open_td is True
+    assert pre_key != open_key

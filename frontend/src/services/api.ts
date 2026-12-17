@@ -480,6 +480,22 @@ export async function fetchStockIntraday(code: string): Promise<import('../types
   return res.json();
 }
 
+export interface BatchIntradaySparklinesResponse {
+  date: string;
+  sessionKey?: string;
+  isTradingDay?: boolean;
+  sparklines: Record<string, Array<{ r: number; p: number }>>;
+}
+
+export async function fetchBatchIntradaySparklines(codes: string[]): Promise<BatchIntradaySparklinesResponse> {
+  const clean = codes.filter((c) => c && !c.startsWith('/'));
+  if (clean.length === 0) return { date: '', sparklines: {} };
+  const url = `${API_BASE}/api/v1/stocks/intraday-sparklines?codes=${encodeURIComponent(clean.join(','))}`;
+  const res = await fetchWithTimeout(url, {}, 15000);
+  if (!res.ok) throw new Error('無法取得批次分時走勢縮圖');
+  return res.json();
+}
+
 export async function fetchTsmcSpread(refresh: boolean = false): Promise<import('../types').TsmcSpreadState> {
   const url = refresh ? `${API_BASE}/api/v1/tsmc-spread?refresh=true` : `${API_BASE}/api/v1/tsmc-spread`;
   const res = await fetchWithTimeout(url, {}, 10000);

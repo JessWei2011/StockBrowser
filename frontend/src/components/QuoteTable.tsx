@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { QuoteState, WatchlistItem, StockAnnouncement, StockMaSummary } from '../types';
 import { filterActiveAnnouncements } from '../utils/announcements';
 import { getSortedRealtimeMaTags } from '../utils/maUtils';
 import { isLimitUpPrice, isLimitDownPrice } from '../utils/limitPriceUtils';
+import { fetchBatchIntradaySparklines } from '../services/api';
 import { StockNotePopover } from './StockNotePopover';
-import { StockTrendSparkline } from './StockTrendSparkline';
+import { StockTrendSparkline, type IntradayPoint } from './StockTrendSparkline';
 
 interface QuoteTableProps {
   items: WatchlistItem[];
@@ -47,11 +48,61 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
 }) => {
   const [draggedIdx, setDraggedIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const [sparklineMap, setSparklineMap] = useState<Record<string, IntradayPoint[]>>({});
+  const [sparklineIsTradingDay, setSparklineIsTradingDay] = useState<boolean | undefined>(undefined);
+  const sparklineSessionRef = React.useRef<string>('');
   const [activeNoteTarget, setActiveNoteTarget] = useState<{
     code: string;
     name: string;
     rect: DOMRect | null;
   } | null>(null);
+
+  const visibleStockCodesKey = useMemo(() => {
+    const codes = Array.from(
+      new Set(
+        items
+          .filter((it) => it.securityType !== 'DIVIDER' && !it.code.startsWith('/'))
+          .map((it) => it.code)
+      )
+    ).sort();
+    return codes.join(',');
+  }, [items]);
+
+  // 批次載入當前列表個股的真實當日分時走勢縮圖 (並每 60 秒自動刷新)
+  useEffect(() => {
+    if (!visibleStockCodesKey) return;
+    const codes = visibleStockCodesKey.split(',');
+    let cancelled = false;
+
+    const loadSparklines = async () => {
+      try {
+        const res = await fetchBatchIntradaySparklines(codes);
+        if (!cancelled && res && res.sparklines) {
+          const nextSession = res.sessionKey || res.date || '';
+          if (typeof res.isTradingDay === 'boolean') {
+            setSparklineIsTradingDay(res.isTradingDay);
+          }
+          if (nextSession && sparklineSessionRef.current && sparklineSessionRef.current !== nextSession) {
+            // 跨日或跨 09:00 開盤會話時整包重置，避免殘留前一日縮圖
+            sparklineSessionRef.current = nextSession;
+            setSparklineMap(res.sparklines);
+          } else {
+            if (nextSession) sparklineSessionRef.current = nextSession;
+            setSparklineMap((prev) => ({ ...prev, ...res.sparklines }));
+          }
+        }
+      } catch (err) {
+        console.warn('[QuoteTable] Failed to fetch batch intraday sparklines:', err);
+      }
+    };
+
+    loadSparklines();
+    const timer = window.setInterval(loadSparklines, 60000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [visibleStockCodesKey]);
 
   const handleOpenNote = (e: React.MouseEvent<HTMLButtonElement>, code: string, name: string) => {
     e.stopPropagation();
@@ -399,6 +450,8 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                       low={q?.low}
                       last={last}
                       previousClose={prev}
+                      intradayPoints={sparklineMap[item.code]}
+                      isTradingDay={sparklineIsTradingDay}
                       code={item.code}
                       name={item.name || q?.name}
                       onClick={onOpenTrendModal ? () => onOpenTrendModal(item.code) : undefined}
@@ -473,7 +526,9 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                     {(() => {
                       const isEtfOrBond = item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase());
                       const ind = indicators[item.code];
-                      const currP = (q?.last && q.last > 0) ? q.last : ((prev && prev > 0) ? prev : null);
+                      const currP = (q?.last && q.last > 0)
+                        ? q.last
+                        : ((prev && prev > 0) ? prev : ((ind?.lastClose && ind.lastClose > 0) ? ind.lastClose : null));
                       const sortedMaTags = getSortedRealtimeMaTags(ind, currP);
 
                       return (

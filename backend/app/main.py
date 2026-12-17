@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import resource
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request
@@ -27,8 +28,29 @@ logging.basicConfig(
 )
 logger = logging.getLogger("main")
 
+
+def _raise_nofile_limit(target: int = 8192) -> None:
+    """Raise soft RLIMIT_NOFILE above macOS launchd's default 256 to prevent SQLite/socket EMFILE."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft >= target:
+            return
+        max_allowed = hard if hard != resource.RLIM_INFINITY else target
+        desired = min(target, max_allowed)
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+        except (ValueError, OSError):
+            # macOS sometimes rejects RLIM_INFINITY as hard limit; retry with finite hard cap
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, max(desired, 10240)))
+        new_soft, new_hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        logger.info(f"Raised RLIMIT_NOFILE soft limit: {soft} -> {new_soft} (hard={new_hard})")
+    except Exception as e:
+        logger.warning(f"Could not raise RLIMIT_NOFILE: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _raise_nofile_limit(8192)
     logger.info("Starting StockBrowser application...")
     # 1. 初始化資料庫與 schema
     await init_db()

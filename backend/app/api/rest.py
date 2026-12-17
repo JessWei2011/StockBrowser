@@ -343,6 +343,16 @@ async def get_stock_chart(
         raise HTTPException(status_code=404, detail=f"Stock {code} report not found in StockCenter")
     return chart_data
 
+@router.get("/stocks/intraday-sparklines")
+async def get_stocks_intraday_sparklines(codes: str = Query("")):
+    """批次獲取多檔個股當日真實分時走勢縮圖點位 (5分鐘級，與點開後走勢圖趨勢一致)"""
+    from backend.app.services.stock_chart_service import get_batch_intraday_sparklines
+    code_list = [c.strip() for c in codes.split(",") if c.strip() and not c.strip().startswith("/")]
+    if not code_list:
+        return {"date": "", "sparklines": {}}
+    return await asyncio.to_thread(get_batch_intraday_sparklines, code_list)
+
+
 @router.get("/stocks/{code}/intraday")
 async def get_stock_intraday(code: str):
     """獲取個股當日即時 1 分鐘級分時走勢數據 (09:00 ~ 13:30)"""

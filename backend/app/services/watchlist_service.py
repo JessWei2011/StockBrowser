@@ -143,7 +143,10 @@ class WatchlistService:
         groups = await db.get_all_groups()
         paused_codes = await db.get_paused_codes()
         server_ver, all_quotes = quote_store.get_all_quotes()
-        all_codes = list({it.code for g in groups for it in g.items})
+        all_codes = list({
+            it.code for g in groups for it in g.items
+            if it.securityType != "DIVIDER" and not it.code.startswith("/")
+        })
         indicators = await asyncio.to_thread(get_multiple_stocks_ma_summary, all_codes)
         return {
             "groups": [g.model_dump() for g in groups],
