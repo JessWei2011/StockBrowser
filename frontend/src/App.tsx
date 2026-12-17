@@ -14,6 +14,7 @@ import {
   fetchStockIndicators,
   setActiveGroup,
   togglePauseSubscription,
+  fetchSystemHealth,
 } from './services/api';
 import { wsClient } from './services/websocket';
 import { Header } from './components/Header';
@@ -1005,6 +1006,47 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleGlobalOrderShortcut);
   }, [standaloneChartCode, isStandaloneVault, isVaultPasswordModalOpen]);
 
+  const [kbarsQuotaInfo, setKbarsQuotaInfo] = useState<{
+    exhausted: boolean;
+    dailyBytes: number;
+    budgetBytes: number;
+    dailyCount: number;
+    usageSource: 'shioaji_api' | 'local_estimate';
+  }>({
+    exhausted: false,
+    dailyBytes: 0,
+    budgetBytes: 500 * 1024 * 1024,
+    dailyCount: 0,
+    usageSource: 'local_estimate',
+  });
+
+  useEffect(() => {
+    if (standaloneChartCode || isStandaloneVault) return;
+    let cancelled = false;
+    const pollHealth = async () => {
+      try {
+        const h = await fetchSystemHealth();
+        if (!cancelled && h) {
+          setKbarsQuotaInfo({
+            exhausted: Boolean(h.kbarsQuotaExhausted),
+            dailyBytes: typeof h.kbarsDailyBytes === 'number' ? h.kbarsDailyBytes : 0,
+            budgetBytes: typeof h.kbarsDailyBudgetBytes === 'number' ? h.kbarsDailyBudgetBytes : 500 * 1024 * 1024,
+            dailyCount: typeof h.kbarsDailyCount === 'number' ? h.kbarsDailyCount : 0,
+            usageSource: h.kbarsUsageSource === 'shioaji_api' ? 'shioaji_api' : 'local_estimate',
+          });
+        }
+      } catch {
+        // 忽略偶發健康檢查失敗，避免干擾主畫面
+      }
+    };
+    pollHealth();
+    const timer = window.setInterval(pollHealth, 30000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [standaloneChartCode, isStandaloneVault]);
+
   // 定時載入 USD/TWD 即時匯率 (初始載入 + 每 30 秒輪詢)
   const loadForex = useCallback(async (force: boolean = false) => {
     try {
@@ -1183,6 +1225,11 @@ export const App: React.FC = () => {
         onOpenNews={() => setIsNewsModalOpen(true)}
         defaultKlineInterval={defaultKlineInterval}
         onToggleDefaultKlineInterval={handleToggleDefaultKlineInterval}
+        kbarsQuotaExhausted={kbarsQuotaInfo.exhausted}
+        kbarsDailyBytes={kbarsQuotaInfo.dailyBytes}
+        kbarsDailyBudgetBytes={kbarsQuotaInfo.budgetBytes}
+        kbarsDailyCount={kbarsQuotaInfo.dailyCount}
+        kbarsUsageSource={kbarsQuotaInfo.usageSource}
       />
 
       <GroupTabs

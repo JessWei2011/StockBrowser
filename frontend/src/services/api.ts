@@ -503,6 +503,23 @@ export async function fetchTsmcSpread(refresh: boolean = false): Promise<import(
   return res.json();
 }
 
+export interface SystemHealthResponse {
+  status: string;
+  kbarsDailyCount?: number;
+  kbarsDailyBytes?: number;
+  kbarsDailyBudgetBytes?: number;
+  kbarsQuotaExhausted?: boolean;
+  kbarsUsageSource?: 'shioaji_api' | 'local_estimate';
+  backfillQueueDepth?: number;
+  lastArchiveDate?: string | null;
+}
+
+export async function fetchSystemHealth(): Promise<SystemHealthResponse> {
+  const res = await fetchWithTimeout(`${API_BASE}/api/v1/health`, {}, 8000);
+  if (!res.ok) throw new Error('無法取得系統健康狀態');
+  return res.json();
+}
+
 export async function refreshTsmcSpread(): Promise<import('../types').TsmcSpreadState> {
   const res = await fetchWithTimeout(`${API_BASE}/api/v1/tsmc-spread/refresh`, { method: 'POST' }, 10000);
   if (!res.ok) throw new Error('刷新台積電期現價差失敗');

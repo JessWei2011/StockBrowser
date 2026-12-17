@@ -54,6 +54,7 @@ router = APIRouter(prefix="/api/v1")
 async def health_check():
     from backend.app.services.kline_backfill import kline_backfill
     server_ver = quote_store.get_server_version()
+    metrics = await asyncio.to_thread(kline_backfill.get_health_metrics)
     return {
         "status": "ok",
         "serverVersion": server_ver,
@@ -63,7 +64,7 @@ async def health_check():
             "lastQuoteTime": shioaji_adapter.last_quote_time,
             "subscribedCount": len(shioaji_adapter.subscribed_codes),
         },
-        **kline_backfill.get_health_metrics(),
+        **metrics,
     }
 
 @router.get("/bootstrap")

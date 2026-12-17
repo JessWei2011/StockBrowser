@@ -144,7 +144,7 @@ export const StockTrendSparkline: React.FC<StockTrendSparklineProps> = ({
       !(isTrading && isStalePointsForTrading(entry.points, currentR))
     ) {
       const merged = entry.points.map((pt) => ({ r: pt.r, p: pt.p }));
-      if (isTrading && z !== null) {
+      if (z !== null && (isTrading || (sessionKey.endsWith(':session') && currentR >= 1.0))) {
         const lastPt = merged[merged.length - 1];
         if (!lastPt || currentR > lastPt.r + 0.002) {
           merged.push({ r: Math.max(lastPt ? lastPt.r + 0.001 : 0, currentR), p: z });

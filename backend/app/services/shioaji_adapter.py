@@ -532,6 +532,9 @@ class ShioajiAdapter:
         self.ca_activated: bool = False
         self._order_modified_prices: dict[str, float] = {}
         self._reconnect_lock = _LoopBoundLock()
+        self._usage_lock = threading.Lock()
+        self._usage_cache_ts: float = 0.0
+        self._usage_cache_val: Optional[dict[str, Any]] = None
         # 專屬券商優先權排程器：單一背景執行緒嚴格序列化外部券商網路 I/O，確保 P0 交易/連線不被 kbars 阻塞
         self._scheduler = PriorityBrokerScheduler()
         self._broker_executor: Optional[ThreadPoolExecutor] = None
@@ -1698,6 +1701,54 @@ class ShioajiAdapter:
         approx_bytes = ts_count * 7 * 8
         daily_bars, hourly_bars = parse_kbars_to_1d_and_60m(kb, is_index=is_index)
         return daily_bars, hourly_bars, approx_bytes
+
+    def _sync_fetch_usage(self) -> Optional[dict[str, Any]]:
+        if not self.api or not self.is_logged_in:
+            return None
+        try:
+            u = self.api.usage()
+            if u is None:
+                return None
+            used_bytes = int(getattr(u, "bytes", 0) or 0)
+            limit_bytes = int(getattr(u, "limit_bytes", 0) or 0)
+            if limit_bytes <= 0:
+                limit_bytes = 500 * 1024 * 1024
+            raw_rem = getattr(u, "remaining_bytes", None)
+            remaining_bytes = int(raw_rem) if raw_rem is not None else max(0, limit_bytes - used_bytes)
+            connections = int(getattr(u, "connections", 0) or 0)
+            return {
+                "bytes": max(0, used_bytes),
+                "limit_bytes": limit_bytes,
+                "remaining_bytes": max(0, remaining_bytes),
+                "connections": connections,
+                "source": "shioaji_api",
+            }
+        except Exception as e:
+            logger.debug(f"Shioaji api.usage() failed: {e}")
+            return None
+
+    def invalidate_usage_cache(self) -> None:
+        # 單一 float 賦值為原子操作，不搶 _usage_lock，避免在 event loop 內被背景 fut.result(3s) 間接阻塞
+        self._usage_cache_ts = 0.0
+
+    def get_usage_status(self, *, force: bool = False, ttl_seconds: float = 30.0) -> Optional[dict[str, Any]]:
+        """取得永豐 Shioaji 伺服器端真實每日流量統計（具執行緒安全與 30 秒快取，不額外消耗流量）"""
+        if not self.api or not self.is_logged_in:
+            return None
+        with self._usage_lock:
+            now_ts = time.time()
+            if not force and self._usage_cache_val is not None and (now_ts - self._usage_cache_ts) < ttl_seconds:
+                return dict(self._usage_cache_val)
+            try:
+                fut = self._scheduler.submit(self._sync_fetch_usage, priority=2)
+                res = fut.result(timeout=3.0)
+                if res is not None:
+                    self._usage_cache_ts = time.time()
+                    self._usage_cache_val = res
+                    return dict(res)
+            except Exception as e:
+                logger.debug(f"get_usage_status failed: {e}")
+            return dict(self._usage_cache_val) if self._usage_cache_val is not None else None
 
     async def get_kbars_1d_and_60m(
         self,

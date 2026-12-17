@@ -22,6 +22,11 @@ interface HeaderProps {
   onOpenNews?: () => void;
   defaultKlineInterval?: '1d' | '60m';
   onToggleDefaultKlineInterval?: () => void;
+  kbarsQuotaExhausted?: boolean;
+  kbarsDailyBytes?: number;
+  kbarsDailyBudgetBytes?: number;
+  kbarsDailyCount?: number;
+  kbarsUsageSource?: 'shioaji_api' | 'local_estimate';
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -44,6 +49,11 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenNews,
   defaultKlineInterval = '1d',
   onToggleDefaultKlineInterval,
+  kbarsQuotaExhausted = false,
+  kbarsDailyBytes = 0,
+  kbarsDailyBudgetBytes = 500 * 1024 * 1024,
+  kbarsDailyCount = 0,
+  kbarsUsageSource = 'local_estimate',
 }) => {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<InstrumentSearchResult[]>([]);
@@ -301,6 +311,27 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <span className={`status-dot ${badgeClass}`} />
               <span className="status-text">{statusText}</span>
+            </div>
+          );
+        })()}
+
+        {(() => {
+          const usedMb = (kbarsDailyBytes / (1024 * 1024)).toFixed(1);
+          const budgetMb = Math.round(kbarsDailyBudgetBytes / (1024 * 1024)) || 500;
+          const pct = Math.min(100, Math.round((kbarsDailyBytes / Math.max(1, kbarsDailyBudgetBytes)) * 100));
+          const srcLabel = kbarsUsageSource === 'shioaji_api' ? '永豐真實用量' : '本地估算';
+          const quotaTitle = kbarsQuotaExhausted
+            ? `Shioaji 當日流量已滿（${srcLabel} ${usedMb} / ${budgetMb} MB，歷史呼叫 ${kbarsDailyCount} 次），今日暫停背景補資料，明日自動重置`
+            : `Shioaji 當日流量正常（${srcLabel} ${usedMb} / ${budgetMb} MB，約 ${pct}%，歷史呼叫 ${kbarsDailyCount} 次）`;
+
+          return (
+            <div
+              className="status-badge"
+              title={quotaTitle}
+              aria-label={kbarsQuotaExhausted ? 'Shioaji 今日流量已滿' : 'Shioaji 今日流量正常'}
+            >
+              <span className={`status-dot ${kbarsQuotaExhausted ? 'danger' : 'live'}`} />
+              <span className="status-text">{kbarsQuotaExhausted ? '流量已滿' : '流量正常'}</span>
             </div>
           );
         })()}

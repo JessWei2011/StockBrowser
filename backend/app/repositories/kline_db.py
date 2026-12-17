@@ -363,9 +363,24 @@ def upsert_sync_meta(
                 status, negative_cache_until, last_error, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(code) DO UPDATE SET
-                daily_min_date = COALESCE(excluded.daily_min_date, kline_sync_meta.daily_min_date),
-                daily_max_date = COALESCE(excluded.daily_max_date, kline_sync_meta.daily_max_date),
-                m60_max_ts = COALESCE(excluded.m60_max_ts, kline_sync_meta.m60_max_ts),
+                daily_min_date = CASE
+                    WHEN excluded.daily_min_date IS NULL THEN kline_sync_meta.daily_min_date
+                    WHEN kline_sync_meta.daily_min_date IS NULL THEN excluded.daily_min_date
+                    WHEN excluded.daily_min_date < kline_sync_meta.daily_min_date THEN excluded.daily_min_date
+                    ELSE kline_sync_meta.daily_min_date
+                END,
+                daily_max_date = CASE
+                    WHEN excluded.daily_max_date IS NULL THEN kline_sync_meta.daily_max_date
+                    WHEN kline_sync_meta.daily_max_date IS NULL THEN excluded.daily_max_date
+                    WHEN excluded.daily_max_date > kline_sync_meta.daily_max_date THEN excluded.daily_max_date
+                    ELSE kline_sync_meta.daily_max_date
+                END,
+                m60_max_ts = CASE
+                    WHEN excluded.m60_max_ts IS NULL THEN kline_sync_meta.m60_max_ts
+                    WHEN kline_sync_meta.m60_max_ts IS NULL THEN excluded.m60_max_ts
+                    WHEN excluded.m60_max_ts > kline_sync_meta.m60_max_ts THEN excluded.m60_max_ts
+                    ELSE kline_sync_meta.m60_max_ts
+                END,
                 status = excluded.status,
                 negative_cache_until = excluded.negative_cache_until,
                 last_error = excluded.last_error,
