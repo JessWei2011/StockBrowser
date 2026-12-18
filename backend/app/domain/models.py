@@ -30,6 +30,7 @@ class QuoteState(BaseModel):
     isAttention: bool = False
     dispositionLevel: int = 0
     dispositionPeriod: Optional[str] = None
+    marketSession: Optional[str] = None
 
 class MarketIndexQuote(BaseModel):
     code: str

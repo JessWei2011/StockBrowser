@@ -128,8 +128,14 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
     return text;
   };
 
-  const formatVolume = (val: number | null | undefined): string => {
+  const formatVolume = (val: number | null | undefined, isUs?: boolean): string => {
     if (val === null || val === undefined || isNaN(val)) return '—';
+    if (isUs) {
+      if (val >= 1_000_000_000) return `${(val / 1_000_000_000).toFixed(2)}B`;
+      if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(1)}M`;
+      if (val >= 1_000) return `${(val / 1_000).toFixed(1)}K`;
+      return val.toLocaleString();
+    }
     return val.toLocaleString();
   };
 
@@ -250,10 +256,11 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                 else if (effectiveChg < 0) changeClass = 'color-down';
               }
 
-              // 2. 檢查漲跌停 (精準依漲跌停價判定，解開漲跌停後燈號即刻熄滅)
-              const isEtfOrBond = item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase());
-              const isLimitUp = isLimitUpPrice(last, q?.limitUp, prev, isEtfOrBond);
-              const isLimitDown = isLimitDownPrice(last, q?.limitDown, prev, isEtfOrBond);
+              const isUsStock = (item.exchange || q?.exchange || '').toUpperCase() === 'US';
+              // 2. 檢查漲跌停 (精準依漲跌停價判定，解開漲跌停後燈號即刻熄滅；美股無漲跌停)
+              const isEtfOrBond = !isUsStock && (item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase()));
+              const isLimitUp = isUsStock ? false : isLimitUpPrice(last, q?.limitUp, prev, isEtfOrBond);
+              const isLimitDown = isUsStock ? false : isLimitDownPrice(last, q?.limitDown, prev, isEtfOrBond);
 
               // 3. 樣式與徽章判定
               let badgeClass = '';
@@ -298,9 +305,18 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                   <td className="td-sticky-stock">
                     {(() => {
                       const isOtc = ((item.exchange || q?.exchange || '').toUpperCase() === 'OTC');
-                      const isEtfOrBond = item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase());
+                      const isEtfOrBond = !isUsStock && (item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase()));
                       const isStarred = Boolean(candidateCodes?.has(item.code));
                       const isTracked = Boolean(quickTrackedCodes?.has(item.code));
+                      const usSessionLabel = isUsStock
+                        ? (q?.marketSession === 'pre'
+                          ? '盤前'
+                          : q?.marketSession === 'post'
+                          ? '盤後'
+                          : q?.marketSession === 'closed'
+                          ? '休市'
+                          : null)
+                        : null;
                       return (
                         <div className="stock-cell-wrap">
                           <span className="drag-handle" title="按住滑鼠拖曳整列以調整順序">⠿</span>
@@ -355,16 +371,30 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                           <span
                             className="stock-clickable"
                             onClick={onSelectStock ? () => onSelectStock(item.code) : undefined}
-                            title={isEtfOrBond ? '點擊開啟 ETF 動態技術走勢圖 (K線/均線/布林/KD/RSI/DMI)' : '點擊開啟個股動態技術走勢圖 (K線/均線/布林/籌碼/大戶)'}
+                            title={
+                              isUsStock
+                                ? '點擊開啟美股技術走勢圖 (日K/60分K/均線/布林/KD/RSI/DMI)'
+                                : isEtfOrBond
+                                ? '點擊開啟 ETF 動態技術走勢圖 (K線/均線/布林/KD/RSI/DMI)'
+                                : '點擊開啟個股動態技術走勢圖 (K線/均線/布林/籌碼/大戶)'
+                            }
                           >
                             <span
-                              className={`exchange-badge ${isOtc ? 'badge-otc' : 'badge-tse'}`}
-                              title={isOtc ? '上櫃股票' : '上市股票'}
+                              className={`exchange-badge ${isUsStock ? 'badge-us' : (isOtc ? 'badge-otc' : 'badge-tse')}`}
+                              title={isUsStock ? '美股 (USD，16 小時日盤即時)' : (isOtc ? '上櫃股票' : '上市股票')}
                             >
-                              {isOtc ? '櫃' : '市'}
+                              {isUsStock ? '美' : (isOtc ? '櫃' : '市')}
                             </span>
-                            <span className={`stock-code ${isOtc ? 'code-otc' : 'code-tse'}`}>{item.code}</span>
+                            <span className={`stock-code ${isUsStock ? 'code-us' : (isOtc ? 'code-otc' : 'code-tse')}`}>{item.code}</span>
                             <span className="stock-name">{item.name || q?.name || ''}</span>
+                            {usSessionLabel && (
+                              <span
+                                className={`stock-badge badge-us-session badge-us-${q?.marketSession}`}
+                                title={q?.marketSession === 'closed' ? '美東 20:00–04:00 及週末無免費夜盤源，維持最新盤後價' : `美股${usSessionLabel}即時報價`}
+                              >
+                                [{usSessionLabel}]
+                              </span>
+                            )}
                           </span>
                         </div>
                       );
@@ -442,36 +472,51 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                     })()}
                   </td>
 
-                  {/* 當日走勢縮圖 */}
+                  {/* 當日走勢縮圖（進階版美股不顯示台股分時縮圖） */}
                   <td className="td-trend">
-                    <StockTrendSparkline
-                      open={q?.open}
-                      high={q?.high}
-                      low={q?.low}
-                      last={last}
-                      previousClose={prev}
-                      intradayPoints={sparklineMap[item.code]}
-                      isTradingDay={sparklineIsTradingDay}
-                      code={item.code}
-                      name={item.name || q?.name}
-                      onClick={onOpenTrendModal ? () => onOpenTrendModal(item.code) : undefined}
-                    />
+                    {isUsStock ? (
+                      <span className="color-neutral">—</span>
+                    ) : (
+                      <StockTrendSparkline
+                        open={q?.open}
+                        high={q?.high}
+                        low={q?.low}
+                        last={last}
+                        previousClose={prev}
+                        intradayPoints={sparklineMap[item.code]}
+                        isTradingDay={sparklineIsTradingDay}
+                        code={item.code}
+                        name={item.name || q?.name}
+                        onClick={onOpenTrendModal ? () => onOpenTrendModal(item.code) : undefined}
+                      />
+                    )}
                   </td>
 
-                  {/* 成交價 */}
+                  {/* 成交價（美股依使用者習慣改顯示於零股價欄，此欄顯示 —） */}
                   <td className="td-num">
-                    {badgeClass ? (
+                    {isUsStock ? (
+                      <span className="color-neutral">—</span>
+                    ) : badgeClass ? (
                       <span className={`cell-badge ${badgeClass}`}>{formatPrice(last, isSimulated)}</span>
                     ) : (
                       <span className={getPriceClass(last, prev)}>{formatPrice(last, isSimulated)}</span>
                     )}
                   </td>
 
-                  {/* 零股價 */}
-                  <td className="td-num" title="盤中零股最新撮合成交價">
-                    <span className={getPriceClass(q?.oddLotLast, prev)}>
-                      {formatPrice(q?.oddLotLast)}
-                    </span>
+                  {/* 零股價（美股以股為單位，即時成交價顯示於此欄） */}
+                  <td
+                    className="td-num"
+                    title={isUsStock ? '美股即時成交價 (USD，以 1 股為單位)' : '盤中零股最新撮合成交價'}
+                  >
+                    {isUsStock ? (
+                      <span className={getPriceClass(last, prev)}>
+                        {formatPrice(last)}
+                      </span>
+                    ) : (
+                      <span className={getPriceClass(q?.oddLotLast, prev)}>
+                        {formatPrice(q?.oddLotLast)}
+                      </span>
+                    )}
                   </td>
 
                   {/* 漲跌 */}
@@ -511,7 +556,12 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                   </td>
 
                   {/* 總量 */}
-                  <td className="td-num td-vol">{formatVolume(q?.totalVolume)}</td>
+                  <td
+                    className="td-num td-vol"
+                    title={isUsStock && q?.totalVolume != null ? `${q.totalVolume.toLocaleString()} 股` : undefined}
+                  >
+                    {formatVolume(q?.totalVolume, isUsStock)}
+                  </td>
 
                   {/* 昨收 */}
                   <td className="td-num color-neutral">{formatPrice(prev)}</td>
@@ -524,7 +574,7 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                   {/* 均線燈號與操作欄位 (個股顯示 5MA/10MA/20MA/60MA 燈號，ETF與債券不用；非財神簿保留刪除鍵) */}
                   <td className="td-action">
                     {(() => {
-                      const isEtfOrBond = item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase());
+                      const isEtfOrBond = !isUsStock && (item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase()));
                       const ind = indicators[item.code];
                       const currP = (q?.last && q.last > 0)
                         ? q.last
@@ -558,19 +608,21 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                             <span className="color-neutral ma-empty">—</span>
                           ) : null}
 
-                          {/* 下單快捷鍵 */}
-                          <button
-                            type="button"
-                            className="btn-order-shortcut"
-                            title={`帶入「${item.name || item.code}」快速下單`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onOpenOrder?.(item.code);
-                            }}
-                          >
-                            <span>下單</span>
-                            <span className="order-shortcut-arrow">↗</span>
-                          </button>
+                          {/* 下單快捷鍵（美股純看股，隱藏永豐下單按鈕） */}
+                          {!isUsStock && (
+                            <button
+                              type="button"
+                              className="btn-order-shortcut"
+                              title={`帶入「${item.name || item.code}」快速下單`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenOrder?.(item.code);
+                              }}
+                            >
+                              <span>下單</span>
+                              <span className="order-shortcut-arrow">↗</span>
+                            </button>
+                          )}
 
                           {/* 停止訂閱與刪除鍵：財神簿外之群組保留操作功能 */}
                           {!isWealthGroup && (
@@ -578,7 +630,13 @@ export const QuoteTable: React.FC<QuoteTableProps> = ({
                               <button
                                 type="button"
                                 className={`btn-cell-pause ${isPaused ? 'paused' : ''}`}
-                                title={isPaused ? '恢復訂閱即時報價' : '停止訂閱即時報價（保留清單、釋放永豐額度）'}
+                                title={
+                                  isPaused
+                                    ? '恢復訂閱即時報價'
+                                    : isUsStock
+                                    ? '暫停訂閱美股即時報價'
+                                    : '停止訂閱即時報價（保留清單、釋放永豐額度）'
+                                }
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onTogglePauseSubscription?.(item.code);

@@ -1899,6 +1899,8 @@ button, input, select, textarea {
   border-collapse: collapse;
   font-size: 14px;
   text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
 }
 
 .quote-table th {
@@ -1915,6 +1917,50 @@ button, input, select, textarea {
   border-bottom: 1px solid var(--border-subtle);
   white-space: nowrap;
   transition: color 0.2s ease;
+}
+
+/* 固定數字欄位最小與預設寬度 + 等寬數字，防止高頻跳價時整排表格左右抖動閃爍 */
+.quote-table .td-num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.quote-table th:nth-child(3),
+.quote-table td:nth-child(3),
+.quote-table th:nth-child(4),
+.quote-table td:nth-child(4) {
+  width: 88px;
+  min-width: 88px;
+}
+
+.quote-table th:nth-child(5),
+.quote-table td:nth-child(5) {
+  width: 90px;
+  min-width: 90px;
+}
+
+.quote-table th:nth-child(6),
+.quote-table td:nth-child(6) {
+  width: 98px;
+  min-width: 98px;
+}
+
+.quote-table th:nth-child(7),
+.quote-table td:nth-child(7),
+.quote-table th:nth-child(8),
+.quote-table td:nth-child(8),
+.quote-table th:nth-child(10),
+.quote-table td:nth-child(10),
+.quote-table th:nth-child(11),
+.quote-table td:nth-child(11) {
+  width: 82px;
+  min-width: 82px;
+}
+
+.quote-table th:nth-child(9),
+.quote-table td:nth-child(9) {
+  width: 94px;
+  min-width: 94px;
 }
 
 .quote-row:hover td {
@@ -2257,6 +2303,55 @@ button, input, select, textarea {
 [data-theme='dark'] .flat-code.code-otc,
 [data-theme='dark'] .card-stock-code.code-otc {
   color: #d8b4fe;
+}
+
+/* 美股 (US)：琥珀青綠 / 靛青色系 */
+.exchange-badge.badge-us {
+  background-color: rgba(13, 148, 136, 0.1);
+  color: #0f766e;
+  border: 1px solid rgba(13, 148, 136, 0.28);
+}
+
+.stock-code.code-us,
+.flat-code.code-us,
+.card-stock-code.code-us {
+  color: #0f766e;
+}
+
+.stock-badge.badge-us-session {
+  margin-left: 4px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.stock-badge.badge-us-pre,
+.stock-badge.badge-us-post {
+  color: #b45309;
+}
+
+.stock-badge.badge-us-closed {
+  color: #64748b;
+}
+
+[data-theme='dark'] .exchange-badge.badge-us {
+  background-color: rgba(45, 212, 191, 0.14);
+  color: #2dd4bf;
+  border-color: rgba(45, 212, 191, 0.3);
+}
+
+[data-theme='dark'] .stock-code.code-us,
+[data-theme='dark'] .flat-code.code-us,
+[data-theme='dark'] .card-stock-code.code-us {
+  color: #5eead4;
+}
+
+[data-theme='dark'] .stock-badge.badge-us-pre,
+[data-theme='dark'] .stock-badge.badge-us-post {
+  color: #fbbf24;
+}
+
+[data-theme='dark'] .stock-badge.badge-us-closed {
+  color: #94a3b8;
 }
 
 /* 顏色與徽章 (台股標準規則) */

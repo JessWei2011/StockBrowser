@@ -639,7 +639,8 @@ class CalendarService:
         month_prefix = f"{year:04d}-{month:02d}"
 
         # 1. 取得使用者自選與持股清單代號
-        user_codes = await db.get_all_subscribed_codes()
+        from backend.app.services.us_quote_adapter import is_us_stock_code
+        user_codes = {c for c in await db.get_all_subscribed_codes() if not is_us_stock_code(c)}
         top_codes = {s["code"] for s in TOP_WEIGHT_STOCKS}
         all_target_codes = user_codes.union(top_codes)
 

@@ -224,6 +224,9 @@ class KlineBackfillService:
         Returns in-memory (daily_bars, hourly_bars) immediately and submits DB persistence
         to the single serialized writer queue without blocking the caller on SQLite commit.
         """
+        from backend.app.services.us_quote_adapter import is_us_stock_code
+        if is_us_stock_code(code):
+            return [], []
         canon = canonicalize_kline_code(code)
         now_ts = datetime.now(timezone.utc).timestamp()
         today_str = _now_tw().strftime("%Y-%m-%d")
@@ -321,6 +324,9 @@ class KlineBackfillService:
 
     async def enqueue(self, code: str, *, force: bool = False) -> bool:
         """Enqueue a symbol for P3 background backfill."""
+        from backend.app.services.us_quote_adapter import is_us_stock_code
+        if is_us_stock_code(code):
+            return False
         if not settings.USE_KLINE_DB_PIPELINE or self._queue is None:
             return False
         canon = canonicalize_kline_code(code)
@@ -619,8 +625,11 @@ class KlineBackfillService:
             except Exception as exc:
                 logger.warning(f"Missed archive check failed: {exc}")
 
+        from backend.app.services.us_quote_adapter import is_us_stock_code
         enqueued_count = 0
         for code in sorted(all_tracked):
+            if is_us_stock_code(code):
+                continue
             canon = canonicalize_kline_code(code)
             needed_days = self._compute_p3_backfill_days(canon, today_tw)
             # 改為增量補齊後，任何有缺口 (needed_days > 0) 的個股皆可低流量自動補齊，不再受限於 >=150 天或全域漏歸檔

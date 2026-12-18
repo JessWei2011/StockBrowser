@@ -128,10 +128,11 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
           else if (effectiveChg < 0) changeClass = 'color-down';
         }
 
-        // 2. 檢查漲跌停 (精準依漲跌停價判定，解開漲跌停後燈號即刻熄滅)
-        const isEtfOrBond = item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase());
-        const isLimitUp = isLimitUpPrice(last, q?.limitUp, prev, isEtfOrBond);
-        const isLimitDown = isLimitDownPrice(last, q?.limitDown, prev, isEtfOrBond);
+        const isUsStock = (item.exchange || q?.exchange || '').toUpperCase() === 'US';
+        // 2. 檢查漲跌停 (精準依漲跌停價判定，解開漲跌停後燈號即刻熄滅；美股無漲跌停)
+        const isEtfOrBond = !isUsStock && (item.code.startsWith('00') || ['ETF', 'BOND'].includes((item.securityType || q?.securityType || '').toUpperCase()));
+        const isLimitUp = isUsStock ? false : isLimitUpPrice(last, q?.limitUp, prev, isEtfOrBond);
+        const isLimitDown = isUsStock ? false : isLimitDownPrice(last, q?.limitDown, prev, isEtfOrBond);
 
         let badgeClass = '';
         if (isLimitUp) {
@@ -204,10 +205,13 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
                       <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
                     </svg>
                   </button>
-                  <span className={`exchange-badge ${isOtc ? 'badge-otc' : 'badge-tse'}`} title={isOtc ? '上櫃股票' : '上市股票'}>
-                    {isOtc ? '櫃' : '市'}
+                  <span
+                    className={`exchange-badge ${isUsStock ? 'badge-us' : (isOtc ? 'badge-otc' : 'badge-tse')}`}
+                    title={isUsStock ? '美股 (USD，16 小時日盤即時)' : (isOtc ? '上櫃股票' : '上市股票')}
+                  >
+                    {isUsStock ? '美' : (isOtc ? '櫃' : '市')}
                   </span>
-                  <span className={`flat-code ${isOtc ? 'code-otc' : 'code-tse'}`}>{item.code}</span>
+                  <span className={`flat-code ${isUsStock ? 'code-us' : (isOtc ? 'code-otc' : 'code-tse')}`}>{item.code}</span>
                   <span className="flat-name" title={item.name || q?.name || ''}>
                     {item.name || q?.name || ''}
                   </span>
@@ -329,19 +333,21 @@ export const CompactCardList: React.FC<CompactCardListProps> = ({
                 })() : null}
               </div>
 
-              {/* 快速下單按鈕 (融入第二行右側，絕不搶佔第一行股票名稱空間) */}
-              <button
-                type="button"
-                className="btn-order-shortcut-modern"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onOpenOrder?.(item.code);
-                }}
-                title={`帶入「${item.name || item.code}」快速下單`}
-              >
-                <span>下單</span>
-                <span className="order-shortcut-arrow">↗</span>
-              </button>
+              {/* 快速下單按鈕 (美股純看股，隱藏永豐下單按鈕) */}
+              {!isUsStock && (
+                <button
+                  type="button"
+                  className="btn-order-shortcut-modern"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenOrder?.(item.code);
+                  }}
+                  title={`帶入「${item.name || item.code}」快速下單`}
+                >
+                  <span>下單</span>
+                  <span className="order-shortcut-arrow">↗</span>
+                </button>
+              )}
             </div>
 
             {/* 排序與刪除控制列：僅在「排序整理模式」開啟時顯示 */}

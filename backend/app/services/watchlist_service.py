@@ -6,6 +6,7 @@ from backend.app.repositories.db import _LoopBoundLock
 from backend.app.settings import settings
 from backend.app.services.quote_store import quote_store
 from backend.app.services.shioaji_adapter import shioaji_adapter, is_taiwan_market_open
+from backend.app.services.us_quote_adapter import us_quote_adapter, is_us_stock_code
 from backend.app.services.tsmc_spread_service import tsmc_spread_service
 from backend.app.services.market_calendar_service import evaluate_tw_market_status, is_chart_live_window
 from backend.app.services.publisher import publisher
@@ -63,38 +64,65 @@ class WatchlistService:
         logger.info(f"Successfully synced {len(items_data)} positions to 財神庫 and 財神簿.")
 
     async def sync_subscriptions(self):
-        """讀取資料庫中所有群組的股票聯集，並向 Shioaji 增量同步訂閱（序列化防重入）"""
+        """讀取資料庫中所有群組的股票聯集，依市場分流同步至 Shioaji（台股）與 USQuoteAdapter（美股）"""
         async with self._sync_lock:
             wanted_codes = await db.get_all_subscribed_codes()
-            current_subscribed = set(shioaji_adapter.subscribed_codes)
-            
-            to_add = wanted_codes - current_subscribed
-            to_remove = current_subscribed - wanted_codes
-            
-            if to_add:
-                logger.info(f"Subscribing to new codes: {to_add}")
-                await shioaji_adapter.async_subscribe_codes(to_add, timeout=3.0)
-                
-            if to_remove:
-                logger.info(f"Unsubscribing from obsolete codes: {to_remove}")
-                await shioaji_adapter.async_unsubscribe_codes(to_remove, timeout=3.0)
+            wanted_us = {c for c in wanted_codes if is_us_stock_code(c) and c not in shioaji_adapter.contracts_cache}
+            wanted_tw = wanted_codes - wanted_us
 
-            # 初始同步時，若尚未指定 active_group_codes，預設以第一個非系統自選群組作為活躍群組
+            # 1. 台股增量同步至 Shioaji（不計入美股，保留完整 96 檔永豐額度）
+            current_tw = set(shioaji_adapter.subscribed_codes)
+            tw_to_add = wanted_tw - current_tw
+            tw_to_remove = current_tw - wanted_tw
+
+            if tw_to_add:
+                logger.info(f"Subscribing to new TW codes: {tw_to_add}")
+                await shioaji_adapter.async_subscribe_codes(tw_to_add, timeout=3.0)
+
+            if tw_to_remove:
+                logger.info(f"Unsubscribing from obsolete TW codes: {tw_to_remove}")
+                await shioaji_adapter.async_unsubscribe_codes(tw_to_remove, timeout=3.0)
+
+            # 2. 美股增量同步至 USQuoteAdapter
+            current_us = us_quote_adapter.subscribed_codes
+            us_to_add = wanted_us - current_us
+            us_to_remove = current_us - wanted_us
+
+            if us_to_add:
+                groups = await db.get_all_groups()
+                us_meta_map: dict[str, dict[str, str]] = {}
+                for g in groups:
+                    for it in g.items:
+                        if it.code in us_to_add:
+                            us_meta_map[it.code] = {"name": it.name, "securityType": it.securityType}
+                await us_quote_adapter.async_subscribe_codes(us_to_add, meta_map=us_meta_map)
+
+            if us_to_remove:
+                await us_quote_adapter.async_unsubscribe_codes(us_to_remove)
+
+            # 初始同步時，若尚未指定 active_group_codes，預設以第一個非系統自選群組的台股作為活躍群組
             if not shioaji_adapter.active_group_codes:
                 groups = await db.get_all_groups()
                 first_wl = next((g for g in groups if not g.isSystemGroup and g.items), None)
                 if first_wl:
                     paused_set = set(await db.get_paused_codes())
-                    codes = {it.code for it in first_wl.items} - paused_set
-                    await shioaji_adapter.async_set_active_group_codes(codes)
+                    codes = {
+                        it.code for it in first_wl.items
+                        if it.code not in paused_set and not is_us_stock_code(it.code)
+                    }
+                    if codes:
+                        await shioaji_adapter.async_set_active_group_codes(codes)
 
     async def set_active_group(self, group_id: str):
-        """根據前端當前瀏覽群組動態配置盤中零股高優先級配額"""
+        """根據前端當前瀏覽群組動態配置盤中零股高優先級配額（僅限台股）"""
         groups = await db.get_all_groups()
         target = next((g for g in groups if g.id == group_id), None)
         if target:
             paused_set = set(await db.get_paused_codes())
-            codes = {it.code for it in target.items} - paused_set
+            codes = {
+                it.code for it in target.items
+                if it.code not in paused_set and not is_us_stock_code(it.code)
+            }
             await shioaji_adapter.async_set_active_group_codes(codes)
 
     def _trigger_sync(self):
@@ -204,19 +232,32 @@ class WatchlistService:
             return item
 
         code = raw_code.upper()
-        # 驗證代號合法性 (若合約快取已建立，且非空)
-        if shioaji_adapter.contracts_cache and code not in shioaji_adapter.contracts_cache:
-            raise ValueError(f"查無台股標的「{code}」，請確認股票代號是否正確")
-
+        is_us = False
         info = shioaji_adapter.contracts_cache.get(code)
-        name = info["name"] if info else code
-        exchange = info["exchange"] if info else "TSE"
-        sec_type = info["securityType"] if info else "STOCK"
-        
+
+        if info is not None:
+            name = info["name"]
+            exchange = info["exchange"]
+            sec_type = info["securityType"]
+        elif is_us_stock_code(code):
+            us_info = await asyncio.to_thread(us_quote_adapter.lookup_instrument, code)
+            if not us_info:
+                raise ValueError(f"查無台股標的或美股標的「{code}」，請確認股票代號是否正確")
+            is_us = True
+            name = us_info["name"]
+            exchange = "US"
+            sec_type = us_info["securityType"]
+        elif shioaji_adapter.contracts_cache:
+            raise ValueError(f"查無台股標的「{code}」，請確認股票代號是否正確")
+        else:
+            name = code
+            exchange = "TSE"
+            sec_type = "STOCK"
+
         item = await db.add_item_to_group(group_id, code, name, exchange, sec_type)
-        # 背景非同步執行訂閱同步，確保 DB 持久化與 API 回傳在 < 50ms 完成
+        # 背景非同步執行訂閱同步，確保 DB 持久化與 API 回傳快速完成
         self._trigger_sync()
-        if settings.USE_KLINE_DB_PIPELINE:
+        if not is_us and settings.USE_KLINE_DB_PIPELINE:
             paused_set = set(await db.get_paused_codes())
             if code not in paused_set:
                 from backend.app.services.kline_backfill import kline_backfill
@@ -250,7 +291,7 @@ class WatchlistService:
         norm = code.strip().upper()
         paused = await db.toggle_code_paused(norm)
         self._trigger_sync()
-        if not paused and settings.USE_KLINE_DB_PIPELINE:
+        if not paused and settings.USE_KLINE_DB_PIPELINE and not is_us_stock_code(norm):
             from backend.app.services.kline_backfill import kline_backfill
             asyncio.create_task(kline_backfill.enqueue(norm))
         await publisher.broadcast_watchlist_changed()

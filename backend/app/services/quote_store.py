@@ -186,9 +186,12 @@ class QuoteStore:
         previous_close: Optional[float] = None,
         limit_up: Optional[float] = None,
         limit_down: Optional[float] = None,
+        change: Optional[float] = None,
+        change_percent: Optional[float] = None,
         source_ts: Optional[str] = None,
         odd_lot_source_ts: Optional[str] = None,
         data_status: Optional[DataStatus] = None,
+        market_session: Optional[str] = None,
         is_simulated: Optional[bool] = None,
         is_attention: Optional[bool] = None,
         disposition_level: Optional[int] = None,
@@ -245,8 +248,16 @@ class QuoteStore:
                     current.limitDown = limit_down
                     changed = True
 
-                # 若尚未設定漲跌停價且昨收有效，自動計算台股漲跌停價
-                if current.previousClose and current.previousClose > 0:
+                # 若尚未設定漲跌停價且昨收有效，僅對台股自動計算漲跌停價（美股無漲跌停）
+                is_us = (current.exchange or "").upper() == "US"
+                if is_us:
+                    if current.limitUp is not None:
+                        current.limitUp = None
+                        changed = True
+                    if current.limitDown is not None:
+                        current.limitDown = None
+                        changed = True
+                elif current.previousClose and current.previousClose > 0:
                     if current.limitUp is None or current.limitDown is None:
                         calc_up, calc_down = calculate_twse_limits(current.previousClose, current.securityType)
                         if current.limitUp is None and calc_up is not None:
@@ -288,6 +299,10 @@ class QuoteStore:
                     current.dataStatus = data_status
                     changed = True
 
+                if market_session is not None and market_session != current.marketSession:
+                    current.marketSession = market_session
+                    changed = True
+
                 if source_ts is not None and source_ts != current.sourceTs:
                     current.sourceTs = source_ts
                     changed = True
@@ -303,8 +318,23 @@ class QuoteStore:
                     current.oddLotSourceTs = odd_lot_source_ts
                     changed = True
 
-            # 計算漲跌與漲幅 (只有當昨收與現價皆有效且大於 0 時才計算)
-            if current.last is not None and current.last > 0 and current.previousClose is not None and current.previousClose > 0:
+            # 計算漲跌與漲幅（若上游已明確提供 change/change_percent 如美股盤前盤後則優先採用）
+            if change is not None:
+                new_chg = round(change, 2)
+                if new_chg != current.change:
+                    current.change = new_chg
+                    changed = True
+                if change_percent is not None:
+                    new_pct = round(change_percent, 2)
+                    if new_pct != current.changePercent:
+                        current.changePercent = new_pct
+                        changed = True
+                elif current.previousClose is not None and current.previousClose > 0:
+                    new_pct = round((new_chg / current.previousClose) * 100, 2)
+                    if new_pct != current.changePercent:
+                        current.changePercent = new_pct
+                        changed = True
+            elif current.last is not None and current.last > 0 and current.previousClose is not None and current.previousClose > 0:
                 new_chg = round(current.last - current.previousClose, 2)
                 new_pct = round((new_chg / current.previousClose) * 100, 2)
                 if new_chg != current.change:

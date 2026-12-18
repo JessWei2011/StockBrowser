@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import re
@@ -135,25 +136,27 @@ async def add_item(group_id: str, body: AddItemRequest):
         item = await watchlist_service.add_item(group_id, code)
 
         if not code.strip().startswith("/"):
-            # 立即在背景非同步預生成該個股的 StockCenter 技術分析報告，確保點擊 K 線時無需等待
-            async def _bg_prefetch(c: str):
-                try:
-                    from backend.app.services.stock_chart_service import find_stock_report_path, is_report_stale, generate_stock_report_via_stockcenter, is_etf_or_bond
-                    if is_etf_or_bond(c):
-                        return
-                    p = await asyncio.to_thread(find_stock_report_path, c)
-                    if not p or not os.path.exists(p) or is_report_stale(p):
-                        logger.info(f"Background pre-fetching StockCenter report for newly added stock {c}...")
-                        await asyncio.to_thread(generate_stock_report_via_stockcenter, c)
-                except Exception as ex:
-                    logger.warning(f"Background prefetch failed for {c}: {ex}")
+            from backend.app.services.us_quote_adapter import is_us_stock_code
+            if not is_us_stock_code(code):
+                # 立即在背景非同步預生成該個股的 StockCenter 技術分析報告，確保點擊 K 線時無需等待
+                async def _bg_prefetch(c: str):
+                    try:
+                        from backend.app.services.stock_chart_service import find_stock_report_path, is_report_stale, generate_stock_report_via_stockcenter, is_etf_or_bond
+                        if is_etf_or_bond(c):
+                            return
+                        p = await asyncio.to_thread(find_stock_report_path, c)
+                        if not p or not os.path.exists(p) or is_report_stale(p):
+                            logger.info(f"Background pre-fetching StockCenter report for newly added stock {c}...")
+                            await asyncio.to_thread(generate_stock_report_via_stockcenter, c)
+                    except Exception as ex:
+                        logger.warning(f"Background prefetch failed for {c}: {ex}")
 
-            asyncio.create_task(_bg_prefetch(code))
+                asyncio.create_task(_bg_prefetch(code))
 
-            # 立即在背景非同步預生成該個股的 AI 筆記（業務/客戶/AI交會點）
-            from backend.app.services.ai_note_service import ai_note_service
-            stock_name = item.name if item else ""
-            asyncio.create_task(ai_note_service.ensure_note(code, stock_name))
+                # 立即在背景非同步預生成該個股的 AI 筆記（業務/客戶/AI交會點）
+                from backend.app.services.ai_note_service import ai_note_service
+                stock_name = item.name if item else ""
+                asyncio.create_task(ai_note_service.ensure_note(code, stock_name))
 
         return item
     except KeyError as e:
@@ -191,7 +194,18 @@ async def toggle_pause_subscription(code: str):
 
 @router.get("/instruments/search", response_model=list[InstrumentSearchResult])
 async def search_instruments(q: str = Query("", min_length=1)):
-    return shioaji_adapter.search_contracts(q)
+    tw_results = list(shioaji_adapter.search_contracts(q))
+    # 若使用者輸入含英文字母（如 NVDA、AAPL、APP、Apple），一併補充 Yahoo 美股搜尋結果
+    q_stripped = q.strip()
+    if any(ch.isascii() and ch.isalpha() for ch in q_stripped):
+        from backend.app.services.us_quote_adapter import us_quote_adapter
+        us_results = await asyncio.to_thread(us_quote_adapter.search_instruments, q_stripped, 8)
+        existing_codes = {r.code if hasattr(r, "code") else r["code"] for r in tw_results}
+        for item in us_results:
+            if item["code"] not in existing_codes:
+                tw_results.append(InstrumentSearchResult(**item))
+                existing_codes.add(item["code"])
+    return tw_results
 
 @router.get("/announcements")
 async def get_announcements():
@@ -329,6 +343,7 @@ async def get_stock_chart(
                         "low": quote_obj.low,
                         "last": quote_obj.last,
                         "totalVolume": quote_obj.totalVolume,
+                        "marketSession": quote_obj.marketSession,
                     }
     except Exception as e:
         logger.warning(f"Failed to fetch live quote for chart {code}: {e}")
@@ -910,6 +925,66 @@ async def refresh_tsmc_spread():
     """手動刷新台積電現貨與期貨最新快照"""
     from backend.app.services.tsmc_spread_service import tsmc_spread_service
     return await tsmc_spread_service.refresh_from_broker()
+
+
+_FIB_LEVELS_SETTING_KEY = "fib_levels_v2"
+_DEFAULT_FIB_LEVELS = [
+    {"ratio": "-0.191", "value": 40086},
+    {"ratio": "-0.382", "value": 39631},
+    {"ratio": "-0.500", "value": 39350},
+    {"ratio": "-0.618", "value": 39069},
+    {"ratio": "-0.809", "value": 38614},
+]
+
+
+class FibLevelPayload(BaseModel):
+    ratio: str
+    value: float
+
+
+class UpdateFibLevelsRequest(BaseModel):
+    levels: list[FibLevelPayload]
+
+
+@router.get("/fib-levels")
+async def get_fib_levels():
+    """取得跨裝置同步之費波納契 5 個點位設定"""
+    raw = await get_setting(_FIB_LEVELS_SETTING_KEY)
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if (
+                isinstance(parsed, list)
+                and len(parsed) == 5
+                and all(
+                    isinstance(item, dict)
+                    and isinstance(item.get("ratio"), str)
+                    and isinstance(item.get("value"), (int, float))
+                    and float(item["value"]) > 0
+                    for item in parsed
+                )
+            ):
+                return {"levels": [{"ratio": str(it["ratio"]), "value": float(it["value"])} for it in parsed]}
+        except Exception:
+            pass
+    return {"levels": _DEFAULT_FIB_LEVELS}
+
+
+@router.put("/fib-levels")
+async def update_fib_levels(body: UpdateFibLevelsRequest):
+    """更新費波納契 5 個點位設定並透過 WebSocket 同步至所有已連線裝置"""
+    if len(body.levels) != 5:
+        raise HTTPException(status_code=400, detail="必須提供 5 組費波納契點位")
+    cleaned = []
+    for item in body.levels:
+        if item.value <= 0:
+            raise HTTPException(status_code=400, detail="點位必須大於 0")
+        val = int(item.value) if float(item.value).is_integer() else round(float(item.value), 2)
+        cleaned.append({"ratio": item.ratio.strip() or "-", "value": val})
+    await set_setting(_FIB_LEVELS_SETTING_KEY, json.dumps(cleaned, ensure_ascii=False))
+    from backend.app.services.publisher import publisher
+    await publisher.broadcast_fib_levels_updated(cleaned)
+    return {"levels": cleaned}
 
 
 

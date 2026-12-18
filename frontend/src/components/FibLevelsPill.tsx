@@ -1,5 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import type { MarketIndexState } from '../types';
+import { fetchFibLevels, saveFibLevels } from '../services/api';
 
 export interface FibLevelItem {
   ratio: string;
@@ -9,25 +10,30 @@ export interface FibLevelItem {
 const STORAGE_KEY = 'stockbrowser_fib_levels_v2';
 
 const DEFAULT_FIB_LEVELS: FibLevelItem[] = [
-  { ratio: '-0.191', value: 37752 },
-  { ratio: '-0.382', value: 37200 },
-  { ratio: '-0.500', value: 36860 },
-  { ratio: '-0.618', value: 36519 },
-  { ratio: '-0.809', value: 35967 },
+  { ratio: '-0.191', value: 40086 },
+  { ratio: '-0.382', value: 39631 },
+  { ratio: '-0.500', value: 39350 },
+  { ratio: '-0.618', value: 39069 },
+  { ratio: '-0.809', value: 38614 },
 ];
+
+function normalizeLevels(raw: unknown): FibLevelItem[] | null {
+  if (
+    Array.isArray(raw) &&
+    raw.length === 5 &&
+    raw.every((item) => typeof item?.ratio === 'string' && Number.isFinite(Number(item?.value)) && Number(item?.value) > 0)
+  ) {
+    return raw.map((item) => ({ ratio: String(item.ratio), value: Number(item.value) }));
+  }
+  return null;
+}
 
 function loadSavedLevels(): FibLevelItem[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_FIB_LEVELS;
-    const parsed = JSON.parse(raw);
-    if (
-      Array.isArray(parsed) &&
-      parsed.length === 5 &&
-      parsed.every((item) => typeof item?.ratio === 'string' && Number.isFinite(Number(item?.value)))
-    ) {
-      return parsed.map((item) => ({ ratio: String(item.ratio), value: Number(item.value) }));
-    }
+    const normalized = normalizeLevels(JSON.parse(raw));
+    if (normalized) return normalized;
   } catch {
     // ignore storage parse error
   }
@@ -52,6 +58,39 @@ export const FibLevelsPill: React.FC<FibLevelsPillProps> = ({ tse, txf, matchWid
       // ignore storage write error
     }
   }, [levels]);
+
+  const syncFromServer = useCallback(() => {
+    fetchFibLevels()
+      .then((serverLevels) => {
+        const normalized = normalizeLevels(serverLevels);
+        if (normalized) {
+          setLevels(normalized);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    syncFromServer();
+    const handleWsUpdate = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      const normalized = normalizeLevels(detail);
+      if (normalized) {
+        setLevels(normalized);
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncFromServer();
+      }
+    };
+    window.addEventListener('stockbrowser:fib_levels_updated', handleWsUpdate);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('stockbrowser:fib_levels_updated', handleWsUpdate);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [syncFromServer]);
 
   // 5 個刻度等距分布於 0%, 25%, 50%, 75%, 100%，三角形採分段線性內插以精準對齊每個刻度
   const getTickPercent = (idx: number): number => (idx / (levels.length - 1)) * 100;
@@ -117,11 +156,19 @@ export const FibLevelsPill: React.FC<FibLevelsPillProps> = ({ tse, txf, matchWid
     setDraftLevels(next);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     const valid = draftLevels.every((l) => Number.isFinite(Number(l.value)) && Number(l.value) > 0);
     if (!valid) return;
-    setLevels(draftLevels.map((l) => ({ ratio: l.ratio.trim() || '-', value: Number(l.value) })));
+    const cleaned = draftLevels.map((l) => ({ ratio: l.ratio.trim() || '-', value: Number(l.value) }));
+    setLevels(cleaned);
     setIsModalOpen(false);
+    try {
+      const saved = await saveFibLevels(cleaned);
+      const normalized = normalizeLevels(saved);
+      if (normalized) setLevels(normalized);
+    } catch (e) {
+      console.error('Failed to sync fib levels to server:', e);
+    }
   };
 
   return (

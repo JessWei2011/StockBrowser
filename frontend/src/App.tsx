@@ -370,6 +370,10 @@ export const App: React.FC = () => {
             })
             .catch(() => {});
         }
+      } else if (msg.type === 'fib_levels_updated') {
+        if (Array.isArray(msg.levels) && msg.levels.length === 5) {
+          window.dispatchEvent(new CustomEvent('stockbrowser:fib_levels_updated', { detail: msg.levels }));
+        }
       } else if (msg.type === 'watchlist_changed') {
         // 自選清單異動：防抖 400ms 避免短時間並發請求風暴
         if (watchlistChangedTimerRef.current) {

@@ -526,4 +526,34 @@ export async function refreshTsmcSpread(): Promise<import('../types').TsmcSpread
   return res.json();
 }
 
+export interface FibLevelItemDto {
+  ratio: string;
+  value: number;
+}
+
+export async function fetchFibLevels(): Promise<FibLevelItemDto[]> {
+  const res = await fetchWithTimeout(`${API_BASE}/api/v1/fib-levels`, {}, 8000);
+  if (!res.ok) throw new Error('無法取得費波納契設定');
+  const data = await res.json();
+  return Array.isArray(data?.levels) ? data.levels : [];
+}
+
+export async function saveFibLevels(levels: FibLevelItemDto[]): Promise<FibLevelItemDto[]> {
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/v1/fib-levels`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ levels }),
+    },
+    8000
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || '儲存費波納契設定失敗');
+  }
+  const data = await res.json();
+  return Array.isArray(data?.levels) ? data.levels : levels;
+}
+
 

@@ -146,8 +146,8 @@ export const Header: React.FC<HeaderProps> = ({
       codeToSubmit = `/${label}`;
       meta = { code: codeToSubmit, name: label, exchange: 'DIVIDER', securityType: 'DIVIDER', reference: null };
     } else {
-      // 若使用者輸入的是代號格式 (4-6 位英數字)，優先以輸入之代號為準
-      const isCodeFormat = /^[0-9A-Z]{4,6}$/.test(codeToSubmit);
+      // 若使用者輸入的是台股代號 (4-6 位英數字) 或美股代號 (1-5 位英文字母，可含 -/. 類別股)，優先以輸入之代號為準
+      const isCodeFormat = /^[0-9A-Z]{4,6}$/.test(codeToSubmit) || /^[A-Z]{1,5}([.-][A-Z]{1,2})?$/.test(codeToSubmit);
       if (!explicitCode && !isCodeFormat && results.length > 0) {
         codeToSubmit = results[0].code;
         meta = results[0];
@@ -210,7 +210,7 @@ export const Header: React.FC<HeaderProps> = ({
             <input
               type="text"
               className="search-input"
-              placeholder="輸入股號、名稱，或 /產業 建立分隔"
+              placeholder="輸入台/美股代號、名稱，或 /產業 建立分隔"
               value={query}
               onChange={(e) => {
                 if (toast) setToast(null);
@@ -255,7 +255,12 @@ export const Header: React.FC<HeaderProps> = ({
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => handleAdd(item.code, item)}
                   >
-                    <span className="dropdown-code">{item.code}</span>
+                    <span className="dropdown-code">
+                      {item.exchange === 'US' && (
+                        <span className="exchange-badge badge-us" style={{ marginRight: 5 }}>美</span>
+                      )}
+                      {item.code}
+                    </span>
                     <span className="dropdown-name">{item.name}</span>
                     {(item.dispositionLevel && item.dispositionLevel > 0) || item.dispositionPeriod ? (
                       <span className="stock-badge badge-disposition">

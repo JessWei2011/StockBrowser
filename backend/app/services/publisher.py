@@ -88,6 +88,14 @@ class BatchPublisher:
             "generatedAt": now_iso(),
         })
 
+    async def broadcast_fib_levels_updated(self, levels: list[dict]):
+        """廣播費波納契點位更新事件給所有 WebSocket 連線之客戶端（跨裝置即時同步）"""
+        await self.broadcast({
+            "type": "fib_levels_updated",
+            "levels": levels,
+            "generatedAt": now_iso(),
+        })
+
     async def start(self):
         if self._running:
             return

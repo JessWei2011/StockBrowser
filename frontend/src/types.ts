@@ -28,6 +28,7 @@ export interface QuoteState {
   isAttention?: boolean;
   dispositionLevel?: number;
   dispositionPeriod?: string | null;
+  marketSession?: string | null;
   sourceTs: string | null;
   oddLotSourceTs?: string | null;
   receivedAt: string;
@@ -408,6 +409,11 @@ export type WebSocketMessage =
       type: 'kline_backfilled';
       code: string;
       intervals: string[];
+      generatedAt: string;
+    }
+  | {
+      type: 'fib_levels_updated';
+      levels: { ratio: string; value: number }[];
       generatedAt: string;
     }
   | {

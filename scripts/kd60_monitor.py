@@ -31,7 +31,7 @@ DEFAULT_API_BASE = "http://localhost:8000"
 DEFAULT_DISCORD_CHANNEL_ID = "1577516665493790731"
 DYNAMIC_GROUP_NAME = "動態區"
 DIVIDER_OVERSOLD_GOLDEN = "/超賣+黃叉"
-DIVIDER_GOLDEN = "/黃叉"
+DIVIDER_GOLDEN = "/黃金交叉"
 MANAGED_DYNAMIC_DIVIDERS = (DIVIDER_OVERSOLD_GOLDEN, DIVIDER_GOLDEN)
 OVERSOLD_KD_STRICT_THRESHOLD = 20.0
 OVERSOLD_KD_NEAR_THRESHOLD = 25.0
@@ -164,6 +164,16 @@ def is_tw_market_open(now_tw: datetime, bootstrap_data: dict | None = None) -> t
 def is_etf(code: str) -> bool:
     """排除 ETF / 債券（00 開頭）"""
     return code.startswith("00")
+
+
+def is_us_stock(code: str, item: dict | None = None) -> bool:
+    """排除美股（exchange == 'US' 或代號非數字開頭）"""
+    if item and str(item.get("exchange") or "").strip().upper() == "US":
+        return True
+    c = code.strip().upper()
+    if not c or c.startswith("/"):
+        return False
+    return not c[0].isdigit()
 
 
 def evaluate_60m_dmi_bullish(kline: list[dict], near_gap: float = 0.0) -> tuple[bool, bool]:
@@ -343,7 +353,14 @@ def scan_kd_crosses(
     for grp in bootstrap.get("groups") or []:
         for item in grp.get("items") or []:
             code = str(item.get("code") or "").strip().upper()
-            if not code or code.startswith("/") or item.get("securityType") == "DIVIDER" or is_etf(code) or code in paused_set:
+            if (
+                not code
+                or code.startswith("/")
+                or item.get("securityType") == "DIVIDER"
+                or is_etf(code)
+                or is_us_stock(code, item)
+                or code in paused_set
+            ):
                 continue
             if code not in watchlist:
                 watchlist[code] = str(item.get("name") or code)
@@ -610,7 +627,7 @@ def sync_dynamic_zone(
 ) -> None:
     """
     自動維護 StockBrowser「動態區」追蹤清單與分類分隔標籤：
-    - 分類順序：/超賣+黃叉（高優先置頂）→ /黃叉（一般黃金交叉）；有股票時才顯示該分類標籤。
+    - 分類順序：/超賣+黃叉（高優先置頂）→ /黃金交叉（一般黃金交叉）；有股票時才顯示該分類標籤。
     - 加入條件：
       * 超賣+黃叉：60m KD 黃金交叉且交叉前/當根 K 或 D <= 25（不檢查 DMI，僅排除 60m K<D 空頭或暫停訂閱）。
       * 一般黃叉：任一週期 KD 金叉 且 60m DMI 符合 (+DI >= -DI) 且未處於 60m KD 空頭。
@@ -671,7 +688,8 @@ def sync_dynamic_zone(
         elif not is_oversold_member and st_c.get("dmi_bearish"):
             weak_codes.add(c)
 
-    to_remove = death_codes | weak_codes | (current_set & paused_set)
+    us_codes_in_dynamic = {c for c in current_set if is_us_stock(c)}
+    to_remove = death_codes | weak_codes | (current_set & paused_set) | us_codes_in_dynamic
     removed: list[str] = []
     for code in sorted(to_remove):
         state.pop(code, None)
@@ -695,7 +713,7 @@ def sync_dynamic_zone(
     for interval in ("60m", "1d"):
         for item in golden_by_interval.get(interval) or []:
             code = str(item.get("code") or "").strip().upper()
-            if not code or code in to_remove or code in paused_set:
+            if not code or is_us_stock(code) or code in to_remove or code in paused_set:
                 continue
             is_oversold_hit = interval == "60m" and bool(item.get("is_oversold_golden"))
             already_oversold = bool(state.get(code, {}).get("oversold"))
@@ -824,7 +842,7 @@ def sync_dynamic_zone(
     if added or removed:
         logger.info(
             f"「{DYNAMIC_GROUP_NAME}」同步完成：新增 {added or '無'}、移出 {removed or '無'}，"
-            f"目前超賣+黃叉 {len(oversold_stocks)} 檔、一般黃叉 {len(normal_stocks)} 檔"
+            f"目前超賣+黃叉 {len(oversold_stocks)} 檔、黃金交叉 {len(normal_stocks)} 檔"
         )
 
 

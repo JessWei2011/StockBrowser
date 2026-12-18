@@ -979,6 +979,10 @@ def parse_stock_report(
     lite: bool = False,
 ) -> Optional[StockAnalysisChartData]:
     """解析 StockCenter 既有的 HTML 分析報告，若啟用 USE_KLINE_DB_PIPELINE 則改走 kline_db + kline_live_cache 管線。"""
+    from backend.app.services.us_quote_adapter import is_us_stock_code
+    if is_us_stock_code(code):
+        return _build_us_stock_chart_via_yahoo(code, interval="1d", live_quote=live_quote)
+
     from backend.app.settings import settings
     if settings.USE_KLINE_DB_PIPELINE:
         return _query_kline_db_pipeline(code, interval="1d", lite=lite, live_quote=live_quote, allow_p1=backfill)
@@ -1342,6 +1346,7 @@ def get_multiple_stocks_ma_summary(codes: list[str]) -> dict[str, dict]:
     from concurrent.futures import ThreadPoolExecutor
     from backend.app.settings import settings
 
+    from backend.app.services.us_quote_adapter import is_us_stock_code
     res = {}
     valid_codes = [c for c in dict.fromkeys(codes) if c and not c.startswith("/")]
     
@@ -1359,6 +1364,25 @@ def get_multiple_stocks_ma_summary(codes: list[str]) -> dict[str, dict]:
 
     if not uncached:
         return res
+
+    # 美股個股/ETF 走 Yahoo 日線快取計算 5/10/20/60 均線，不進台股 kline_db
+    us_uncached = [c for c in uncached if is_us_stock_code(c)]
+    if us_uncached:
+        def _fetch_us_ma(c: str):
+            try:
+                return c, _get_us_stock_ma_summary(c)
+            except Exception as e:
+                logger.debug(f"US MA summary failed for {c}: {e}")
+                return c, None
+
+        with ThreadPoolExecutor(max_workers=min(4, len(us_uncached))) as executor:
+            for c, s in executor.map(_fetch_us_ma, us_uncached):
+                if s:
+                    _ma_cache[c] = (now_ts, s)
+                    res[c] = s
+        uncached = [c for c in uncached if c not in us_uncached]
+        if not uncached:
+            return res
 
     if settings.USE_KLINE_DB_PIPELINE:
         from datetime import timezone as _tz, timedelta as _td
@@ -1793,11 +1817,12 @@ def get_batch_intraday_sparklines(codes: list[str]) -> dict:
     ttl = 60.0 if _is_tw_trading_window(tw_now) else 300.0
     now_ts = time.time()
 
+    from backend.app.services.us_quote_adapter import is_us_stock_code
     clean_codes: list[str] = []
     seen: set[str] = set()
     for raw in codes:
         c = raw.strip()
-        if not c or c.startswith("/") or c in seen:
+        if not c or c.startswith("/") or c in seen or is_us_stock_code(c):
             continue
         seen.add(c)
         clean_codes.append(c)
@@ -1998,6 +2023,10 @@ def get_60m_chart_data(
     取得個股、ETF 或指數之 60 分 K 線資料，並計算均線、布林、KD、RSI、DMI 指標。
     啟用 USE_KLINE_DB_PIPELINE 時台股與 IX0001/IX0043 走 kline_db + kline_live_cache；美股維持 Yahoo。
     """
+    from backend.app.services.us_quote_adapter import is_us_stock_code
+    if is_us_stock_code(code):
+        return _build_us_stock_chart_via_yahoo(code, interval="60m", live_quote=live_quote)
+
     from backend.app.settings import settings
     if settings.USE_KLINE_DB_PIPELINE:
         return _query_kline_db_pipeline(code, interval="60m", lite=lite, live_quote=live_quote)
@@ -2455,6 +2484,235 @@ def _load_chips_margin_holders_for_pipeline(
             logger.warning(f"Failed to enrich margin metrics for {canon}: {e}")
 
     return inst_data, margin_data, holders_data
+
+
+_us_chart_cache: dict[tuple[str, str], tuple[float, StockAnalysisChartData]] = {}
+
+
+def _get_us_stock_ma_summary(code: str) -> Optional[dict]:
+    """透過 Yahoo Finance 取得美股日線並計算 5/10/20/60 均線摘要。"""
+    import math
+    import yfinance as yf
+    from zoneinfo import ZoneInfo
+    from backend.app.services.us_quote_adapter import to_yahoo_us_symbol
+
+    sym = to_yahoo_us_symbol(code)
+    today_et = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+    dated_closes: list[tuple[str, float]] = []
+
+    try:
+        df = yf.Ticker(sym).history(period="6mo", interval="1d", auto_adjust=False)
+        if df is not None and not df.empty:
+            for ts_idx, row in df.iterrows():
+                c = float(row["Close"])
+                if math.isnan(c) or c <= 0:
+                    continue
+                dated_closes.append((ts_idx.strftime("%Y-%m-%d"), round(c, 2)))
+    except Exception as exc:
+        logger.debug(f"yfinance MA history failed for {code}, trying v8 chart fallback: {exc}")
+
+    # Fallback: Yahoo v8 chart JSON (faster & independent of yfinance session)
+    if not dated_closes:
+        try:
+            import requests
+            r = requests.get(
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
+                params={"range": "6mo", "interval": "1d"},
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                timeout=6.0,
+            )
+            if r.status_code == 200:
+                res_list = (r.json().get("chart") or {}).get("result") or []
+                if res_list:
+                    ts_list = res_list[0].get("timestamp") or []
+                    quotes = ((res_list[0].get("indicators") or {}).get("quote") or [{}])[0]
+                    closes_raw = quotes.get("close") or []
+                    et_tz = ZoneInfo("America/New_York")
+                    for ts_val, c_val in zip(ts_list, closes_raw):
+                        if ts_val is None or c_val is None:
+                            continue
+                        cf = float(c_val)
+                        if math.isnan(cf) or cf <= 0:
+                            continue
+                        d_str = datetime.fromtimestamp(int(ts_val), tz=et_tz).strftime("%Y-%m-%d")
+                        dated_closes.append((d_str, round(cf, 2)))
+        except Exception as exc:
+            logger.debug(f"Yahoo v8 chart MA fallback failed for {code}: {exc}")
+
+    if not dated_closes:
+        return None
+
+    closes = [c for _, c in dated_closes]
+    recent_closes = [c for d, c in dated_closes if d < today_et][-59:]
+
+    def _calc_ma(vals: list[float], period: int) -> Optional[float]:
+        if len(vals) < period:
+            return None
+        return round(sum(vals[-period:]) / period, 2)
+
+    stock_name = code
+    try:
+        from backend.app.services.quote_store import quote_store
+        with quote_store._lock:
+            q_obj = quote_store._quotes.get(code)
+            if q_obj and q_obj.name:
+                stock_name = q_obj.name
+    except Exception:
+        pass
+
+    return {
+        "code": code,
+        "name": stock_name,
+        "ma5": _calc_ma(closes, 5),
+        "ma10": _calc_ma(closes, 10),
+        "ma20": _calc_ma(closes, 20),
+        "ma60": _calc_ma(closes, 60),
+        "lastClose": closes[-1],
+        "recentCloses": recent_closes,
+    }
+
+
+def _build_us_stock_chart_via_yahoo(
+    code: str,
+    interval: str = "1d",
+    live_quote: Optional[dict] = None,
+) -> Optional[StockAnalysisChartData]:
+    """透過 Yahoo Finance 取得美股日 K / 60 分 K 並計算完整技術指標（均線、布林、KD、RSI、DMI）。"""
+    import math
+    import yfinance as yf
+    from zoneinfo import ZoneInfo
+    from backend.app.services.us_quote_adapter import to_yahoo_us_symbol
+
+    norm = code.strip().upper()
+    sym = to_yahoo_us_symbol(norm)
+    cache_key = (norm, interval)
+    now_ts = time.time()
+
+    base_bars: Optional[list[KlineBar]] = None
+    stock_name = norm
+    try:
+        from backend.app.services.quote_store import quote_store
+        with quote_store._lock:
+            q_obj = quote_store._quotes.get(norm)
+            if q_obj and q_obj.name:
+                stock_name = q_obj.name
+    except Exception:
+        pass
+
+    cached = _us_chart_cache.get(cache_key)
+    if cached and (now_ts - cached[0] < 60.0):
+        base_bars = [b.model_copy() for b in cached[1].kline]
+        if cached[1].name:
+            stock_name = cached[1].name
+    else:
+        try:
+            if interval == "60m":
+                df = yf.Ticker(sym).history(period="60d", interval="60m", auto_adjust=False)
+            else:
+                df = yf.Ticker(sym).history(period="2y", interval="1d", auto_adjust=False)
+        except Exception as exc:
+            logger.warning(f"US stock Yahoo {interval} fetch failed for {norm} ({sym}): {exc}")
+            return None
+
+        if df is None or df.empty:
+            return None
+
+        bars: list[KlineBar] = []
+        for ts_idx, row in df.iterrows():
+            o = float(row["Open"])
+            h = float(row["High"])
+            l = float(row["Low"])
+            c = float(row["Close"])
+            v = float(row["Volume"]) if "Volume" in row and not math.isnan(float(row["Volume"])) else 0.0
+            if any(math.isnan(x) for x in (o, h, l, c)) or c <= 0:
+                continue
+            dt_str = ts_idx.strftime("%Y-%m-%d %H:%M") if interval == "60m" else ts_idx.strftime("%Y-%m-%d")
+            bars.append(
+                KlineBar(
+                    date=dt_str,
+                    open=round(o, 2),
+                    high=round(h, 2),
+                    low=round(l, 2),
+                    close=round(c, 2),
+                    volume=round(max(0.0, v), 2),
+                )
+            )
+
+        if not bars:
+            return None
+
+        base_bars = bars
+        _us_chart_cache[cache_key] = (
+            now_ts,
+            StockAnalysisChartData(
+                code=norm,
+                name=stock_name,
+                title=f"{stock_name} ({norm}) {'60分K' if interval == '60m' else ''}技術分析",
+                lastUpdate=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                kline=[b.model_copy() for b in bars],
+                institutional=[],
+                margin=[],
+                holders=[],
+                isAppendedToday=False,
+                source="yahoo_raw",
+                backfillStatus="ready",
+                barCount=len(bars),
+            ),
+        )
+
+    kline_bars = base_bars
+    is_appended = False
+    # 僅於美股正規交易時段 (regular) 疊加當日盤中即時 K 棒，避免盤前/盤後混用昨日正規開高低
+    live_session = (live_quote or {}).get("marketSession")
+    if (
+        interval == "1d"
+        and live_quote
+        and live_quote.get("last")
+        and float(live_quote["last"]) > 0
+        and live_session == "regular"
+    ):
+        cur_p = round(float(live_quote["last"]), 2)
+        today_et = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m-%d")
+        last_b = kline_bars[-1]
+        if last_b.date == today_et:
+            last_b.close = cur_p
+            last_b.high = max(last_b.high, cur_p)
+            last_b.low = min(last_b.low, cur_p)
+            if live_quote.get("totalVolume") and float(live_quote["totalVolume"]) > last_b.volume:
+                last_b.volume = round(float(live_quote["totalVolume"]), 2)
+            is_appended = True
+        else:
+            open_p = round(float(live_quote["open"]), 2) if live_quote.get("open") else cur_p
+            high_p = max(round(float(live_quote["high"]), 2), cur_p) if live_quote.get("high") else cur_p
+            low_p = min(round(float(live_quote["low"]), 2), cur_p) if live_quote.get("low") else cur_p
+            vol_v = round(float(live_quote["totalVolume"]), 2) if live_quote.get("totalVolume") else 0.0
+            kline_bars.append(
+                KlineBar(
+                    date=today_et,
+                    open=open_p,
+                    high=high_p,
+                    low=low_p,
+                    close=cur_p,
+                    volume=vol_v,
+                )
+            )
+            is_appended = True
+
+    recalculate_indicators(kline_bars)
+    return StockAnalysisChartData(
+        code=norm,
+        name=stock_name,
+        title=f"{stock_name} ({norm}) {'60分K' if interval == '60m' else ''}技術分析",
+        lastUpdate=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        kline=kline_bars,
+        institutional=[],
+        margin=[],
+        holders=[],
+        isAppendedToday=is_appended,
+        source="yahoo_raw",
+        backfillStatus="ready",
+        barCount=len(kline_bars),
+    )
 
 
 def _query_kline_db_pipeline(

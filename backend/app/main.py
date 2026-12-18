@@ -11,6 +11,7 @@ from backend.app.settings import settings
 from backend.app.repositories.db import init_db
 from backend.app.repositories.kline_db import init_kline_db, kline_db_writer
 from backend.app.services.shioaji_adapter import shioaji_adapter
+from backend.app.services.us_quote_adapter import us_quote_adapter
 from backend.app.services.publisher import publisher
 from backend.app.services.watchlist_service import watchlist_service
 from backend.app.services.announcement_service import announcement_service
@@ -57,9 +58,10 @@ async def lifespan(app: FastAPI):
     await init_db()
     init_kline_db()
     
-    # 2. 啟動 Shioaji Adapter
+    # 2. 啟動 Shioaji Adapter（台股）與 USQuoteAdapter（美股 16 小時日盤）
     loop = asyncio.get_running_loop()
     shioaji_adapter.start(loop)
+    us_quote_adapter.start()
     
     # 3. 同步永豐持股至「財神簿」固定分頁
     await watchlist_service.sync_wealth_book()
@@ -121,6 +123,7 @@ async def lifespan(app: FastAPI):
     await publisher.stop()
     await calendar_service.stop()
     await announcement_service.stop()
+    await us_quote_adapter.stop()
     shioaji_adapter.stop()
     kline_db_writer.stop()
     logger.info("StockBrowser shutdown complete.")

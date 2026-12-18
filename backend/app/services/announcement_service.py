@@ -257,7 +257,8 @@ class AnnouncementService:
     async def refresh_all_announcements(self, reason: str = "manual") -> dict[str, list[dict]]:
         """全量抓取全市場所有個股的公告：最新每月自結營收、重大訊息、除權息預告、財報/法說會日程、官方季報獲利、注意處置"""
         logger.info(f"Starting announcements refresh across market (reason: {reason})...")
-        wanted_codes = await db.get_all_subscribed_codes()
+        from backend.app.services.us_quote_adapter import is_us_stock_code
+        wanted_codes = {c for c in await db.get_all_subscribed_codes() if not is_us_stock_code(c)}
         top_weights = {"2330", "2317", "2454", "2382", "2308", "2881", "2882", "2303", "3231", "3711", "2603", "3008", "2357"}
         wanted_codes = wanted_codes.union(top_weights)
 
